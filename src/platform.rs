@@ -1,6 +1,7 @@
 use std::{
     mem::zeroed,
     ptr::{null, null_mut},
+    sync::{Arc, Mutex},
 };
 use vdesk_wm::{config::*, ipc::wide, layout::Rect, screen::*, visibility::*};
 use windows_sys::{
@@ -27,10 +28,37 @@ pub fn cursor(displays: &[Monitor]) -> Option<&Monitor> {
 pub fn foreground() -> usize {
     unsafe { GetForegroundWindow() as _ }
 }
-pub fn focus(id: usize) {
+/// Returns false when Windows denies the activation.
+pub fn focus(id: usize) -> bool {
+    unsafe { SetForegroundWindow(id as _) != 0 }
+}
+/// Asks a window to close. The application can show a prompt or refuse.
+pub fn close(id: usize) -> Result<(), String> {
     unsafe {
-        SetForegroundWindow(id as _);
+        if IsWindowEnabled(id as _) == 0 {
+            return Err("the window waits for a dialog".into());
+        }
+        if PostMessageW(id as _, WM_CLOSE, 0, 0) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
     }
+    Ok(())
+}
+/// Starts a program without a shell and records a failure once the attempt ends.
+pub fn launch(program: String, args: Vec<String>, failure: Arc<Mutex<Option<String>>>) {
+    std::thread::spawn(move || {
+        let mut command = std::process::Command::new(&program);
+        command.args(args);
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            command.current_dir(home);
+        }
+        match command.spawn() {
+            Ok(child) => unsafe {
+                AllowSetForegroundWindow(child.id());
+            },
+            Err(e) => *failure.lock().unwrap() = Some(format!("cannot launch {program}: {e}")),
+        }
+    });
 }
 pub fn fullscreen(id: usize, m: &Monitor) -> bool {
     !zoomed(id) && bounds(id).1 == m.full
@@ -143,42 +171,6 @@ pub fn inspect(id: usize, c: &Config, known: bool) -> Option<(u32, Action)> {
             },
         ))
     }
-}
-pub fn hotkey(s: &str) -> Result<(u32, u32), String> {
-    let mut parts = s.split('+');
-    let key = parts.next_back().unwrap().to_ascii_uppercase();
-    let mut mods = MOD_NOREPEAT;
-    for p in parts {
-        mods |= match p.to_ascii_lowercase().as_str() {
-            "alt" => MOD_ALT,
-            "ctrl" => MOD_CONTROL,
-            "shift" => MOD_SHIFT,
-            "win" => MOD_WIN,
-            _ => return Err(format!("invalid modifier {p}")),
-        }
-    }
-    let vk = match key.as_str() {
-        "LEFT" => VK_LEFT,
-        "RIGHT" => VK_RIGHT,
-        "UP" => VK_UP,
-        "DOWN" => VK_DOWN,
-        "SPACE" => VK_SPACE,
-        "ENTER" => VK_RETURN,
-        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
-            key.as_bytes()[0] as u16
-        }
-        _ if key.starts_with('F') => {
-            VK_F1
-                + key[1..]
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|n| (1..=24).contains(n))
-                    .ok_or("invalid function key")?
-                - 1
-        }
-        _ => return Err(format!("invalid key {key}")),
-    };
-    Ok((mods, vk as _))
 }
 pub fn startup(on: bool) -> Result<(), String> {
     unsafe {
@@ -409,4 +401,18 @@ impl Drop for BorderWindow {
             DestroyWindow(self.0);
         }
     }
+}
+
+#[test]
+fn a_failed_launch_is_reported() {
+    let failure = Arc::new(Mutex::new(None));
+    let program = "vdesk-wm missing \u{540d}.exe";
+    launch(program.into(), vec!["a b".into()], failure.clone());
+    let start = std::time::Instant::now();
+    while failure.lock().unwrap().is_none() {
+        assert!(start.elapsed().as_secs() < 10);
+        std::thread::yield_now()
+    }
+    let text = failure.lock().unwrap().take().unwrap();
+    assert!(text.contains(program), "{text}");
 }

@@ -1,17 +1,20 @@
 #![windows_subsystem = "windows"]
 mod manager;
 mod platform;
-use manager::{Manager, RESPONDED, RESTORE, SETTLE};
+mod pointer;
+use manager::{Change, FOLLOW, Manager, RESPONDED, RESTORE, SETTLE};
 use platform::*;
+use pointer::GESTURE;
 use std::{
     mem::zeroed,
     ptr::{null, null_mut},
     sync::{
+        Mutex,
         atomic::{AtomicIsize, Ordering},
         mpsc,
     },
 };
-use vdesk_wm::{config::*, ipc::*, visibility};
+use vdesk_wm::{config::*, ipc::*, layout::Rect, screen::bounds, visibility};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -27,6 +30,12 @@ const UPDATE: u32 = WM_APP + 3;
 const DESKTOP: u32 = WM_APP + 4;
 const CONFIG: u32 = WM_APP + 5;
 const GEOMETRY: u32 = WM_APP + 6;
+const DRAG_START: u32 = WM_APP + 9;
+const DRAG_END: u32 = WM_APP + 10;
+const RELEASE: u32 = WM_APP + 11;
+const DROP: usize = 8;
+/// The window in the last native move or resize, with its bounds at the start.
+static DRAG: Mutex<Option<(usize, Rect)>> = Mutex::new(None);
 fn post(msg: u32) {
     unsafe {
         PostMessageW(WINDOW.load(Ordering::Relaxed) as _, msg, 0, 0);
@@ -41,6 +50,11 @@ unsafe extern "system" fn event(
     _: u32,
     _: u32,
 ) {
+    if e == EVENT_SYSTEM_DESKTOPSWITCH {
+        // The lock screen and UAC receive the button release instead of this desktop.
+        post(RELEASE);
+        return;
+    }
     if h.is_null() || object != 0 || child != 0 {
         return;
     }
@@ -48,6 +62,11 @@ unsafe extern "system" fn event(
         if foreground() == h as usize {
             post(GEOMETRY)
         }
+    } else if e == EVENT_SYSTEM_MOVESIZESTART {
+        *DRAG.lock().unwrap() = Some((h as _, bounds(h as _).1));
+        post(DRAG_START)
+    } else if e == EVENT_SYSTEM_MOVESIZEEND {
+        post(DRAG_END)
     } else {
         post(UPDATE)
     }
@@ -129,7 +148,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         for (a, b) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
@@ -163,7 +183,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             None
         };
         watch_config();
-        manager.refresh(false);
+        manager.refresh(Change::Instant);
         let mut msg: MSG = zeroed();
         let mut pending = false;
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -188,7 +208,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 DESKTOP => {
-                    manager.refresh(false);
+                    manager.refresh(Change::Instant);
                     SetTimer(h, 4, 350, None);
                 }
                 GEOMETRY => {
@@ -196,22 +216,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         post(UPDATE)
                     }
                 }
+                GESTURE => manager.gesture_signals(),
+                RELEASE => manager.cancel_gesture(),
+                DRAG_START => {
+                    let drag = DRAG.lock().unwrap().take();
+                    if let Some((id, start)) = drag {
+                        manager.drag_start(id, start)
+                    }
+                }
+                DRAG_END => {
+                    // Windows can still apply the last size, or restore it after Escape.
+                    SetTimer(h, DROP, 25, None);
+                }
                 RESPONDED => manager.responded(msg.wParam),
                 WM_TIMER => {
-                    if msg.wParam != 1 {
+                    if !matches!(msg.wParam, 1 | FOLLOW) {
                         KillTimer(h, msg.wParam);
                     }
                     match msg.wParam {
                         1 => manager.tick(),
                         2 => {
                             pending = false;
-                            manager.refresh(true)
+                            manager.refresh(Change::Event)
                         }
                         3 => {
                             let _ = manager.reload(false);
                         }
-                        4 | RESTORE => manager.refresh(false),
+                        4 | RESTORE => manager.refresh(Change::Instant),
                         SETTLE => manager.settle(),
+                        FOLLOW => manager.follow(),
+                        DROP => manager.drag_end(),
                         _ => {}
                     }
                 }

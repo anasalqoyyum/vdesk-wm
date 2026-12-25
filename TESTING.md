@@ -57,6 +57,7 @@ The default run skips `crash` and `desktop`. Both coincided with Explorer crashe
 | `removal` | A simulated display disappeared with active, inactive, minimized, floating and fullscreen windows, during Game Mode and before a switch. It returned in another order. Shutdown and `recover` also ran without it. |
 | `lifecycle` | Focused insertion, sibling promotion, reinsertion, manual maximize, a 900 ms startup restore, fixed-size windows, title rules and a workspace too small for its clients. |
 | `spaces` | Independent trees, both follow settings, moves of tiled and floating windows, focus and ratios after returning, explicit monitors and a locked foreground. |
+| `controls` | Not run yet. See the remaining checks. |
 | `offscreen` | `recover` brought normal and maximized windows back from outside the real displays. Windows itself corrected the minimized window during setup. |
 
 Response times while one client was stalled, measured from the test program over the named pipe. The hotkey rows post `WM_HOTKEY` to the daemon and wait for the window to change visibility.
@@ -89,6 +90,24 @@ Treat per-monitor mode as experimental. These checks are open.
 * **Real displays.** Physical disconnect and reconnect, different scaling, and Explorer restart. The simulation cannot show how Windows moves windows by itself.
 * **Elevated windows.** The daemon skips processes it cannot query or that are elevated. No elevated window was tested because that needs a UAC prompt.
 * **Physical hotkeys.** The latency test posts the message and does not press keys.
+* **Daily window management.** Unit tests cover the logic of milestone 2. No daemon run has covered it. The next section lists the open checks.
+
+### Daily window management
+
+Unit tests cover shortcut parsing, duplicate bindings, repeat defaults, launch arguments, direction choice in nested and uneven trees, display adjacency with negative and offset coordinates, split limits, repeated resizing, edge drags, animation overrides and the mouse button state machine. They use rectangles and do not create windows.
+
+The `controls` scenario reserves shortcuts in the test process and covers conflicts, a rejected config while windows are hidden, cross-display focus, width steps and close requests. It compiles but has not run. These checks need a desktop.
+
+* Run `controls` and repeat the other default scenarios and `check.ps1`.
+* Hold Alt+= and Alt+- on both sides of a split, and with an application that rounds its size to character cells.
+* Drag edges and corners with the mouse. Press Escape during a drag. Pause and enter Game Mode during a drag. Repeat on displays with different scaling.
+* Move and resize tiled and floating windows with both gestures, including across displays. Check that releasing Alt opens no menu, that Alt+click works in an editor, and that the window under the pointer gets the focus.
+* Lock the session or open a UAC prompt during a gesture. The gesture must end.
+* Measure drag latency, and idle CPU with gestures enabled and disabled.
+* Close an application with unsaved work and cancel its prompt. Try an elevated window.
+* Launch Windows Terminal and a missing program from shortcuts. Check that the new window gets the focus.
+* Use every tray command. Restart Explorer. Sign in with startup enabled, then disabled.
+* Check each animation override with a real browser and terminal.
 
 Recovery cannot infer a new application hide request while the window is already hidden by the manager. An application that calls `SW_HIDE` in the instant between the visibility check and the marker can be shown by recovery.
 

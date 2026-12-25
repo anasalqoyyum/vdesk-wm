@@ -55,13 +55,60 @@ When a display disconnects, its windows move to the primary display. The visible
 | Alt+Shift+1 through Alt+Shift+9 | `movetoworkspace N` |
 | Alt+Shift+J or K | `focusnext` or `focusprev` |
 | Alt+H, J, K, L | `movefocus left`, `down`, `up`, `right` |
+| Alt+Q | `closewindow` |
+| Alt+= or Alt+- | `resizewindow width 50` or `width -50` |
+| Alt+Shift+= or Alt+Shift+- | `resizewindow height 50` or `height -50` |
 | Alt+Shift+arrow | `swapwindow DIRECTION` |
 | Alt+Ctrl+Left or Right | `focusmonitor DIRECTION` |
 | Alt+Ctrl+Shift+Left or Right | `movetomonitor DIRECTION` |
 | Alt+F | `togglefloating` |
 | Alt+Shift+P | `game-mode toggle` |
+| Alt+left drag | Move a window |
+| Alt+right drag | Resize a window |
 
-`keybindings` replaces the default map. Keep a binding for `game-mode toggle`. The daemon adds the number shortcuts unless `workspaceShortcuts` is false. An explicit mapping for the same key takes precedence. Check `doctor` for registration conflicts. The CLI remains available during Game Mode.
+`keybindings` replaces the default map. Keep a binding for `game-mode toggle`. The daemon adds the number shortcuts unless `workspaceShortcuts` is false. An explicit mapping for the same key takes precedence. An existing config file contains its own map, so new default shortcuts do not appear in it. Add them by hand.
+
+A pause or Game Mode releases every shortcut except `game-mode toggle`, `game-mode off` and `resume`. `status` lists shortcuts that another program holds under `hotkeyConflicts`. `resumeShortcut` is false if no resume shortcut is registered. The CLI works in that case, with or without the tray. `reload` and each resume register the shortcuts again. `shortcutError` holds the error of the last shortcut and clears when you press the next one.
+
+### Shortcut syntax
+
+Join `Alt`, `Ctrl`, `Shift` and `Win` with one key, such as `Alt+Shift+H`. Keys are letters, digits, `F1` to `F24`, `Left`, `Right`, `Up`, `Down`, `Space`, `Enter` and these punctuation keys.
+
+| Key | Name |
+| --- | --- |
+| `=` | `Equal` |
+| `-` | `Minus` |
+| `[` | `LeftBracket` |
+| `]` | `RightBracket` |
+| `;` | `Semicolon` |
+
+The symbol and the name mean the same key. Two spellings of one shortcut are rejected as duplicates. Write Shift explicitly. `Alt+Shift+=` is valid, and `Alt++` or `Alt+Plus` is rejected. Brackets and the semicolon refer to the Windows key codes that a US layout uses for them.
+
+Holding a `resizewindow` shortcut repeats it. Other commands run once per press. Set `repeat` to change that for one binding.
+
+```json
+"Alt+[": { "command": "resizewindow left 20", "repeat": false }
+```
+
+### Launch programs
+
+Bind a program with `launch` and pass each argument as its own string. No program is bound by default.
+
+```json
+"Alt+Enter": { "launch": "wt.exe", "args": ["-d", "C:\\My Files"] }
+```
+
+`launch` takes a file name that Windows can find or an absolute path. The program starts in your user folder with your rights. The daemon does not use a shell and rejects `.bat` and `.cmd` files, because Windows runs those through `cmd.exe`. A failed launch appears in `shortcutError`. The CLI and the named pipe cannot launch programs.
+
+### Directional focus
+
+`movefocus` picks the nearest window in the direction on the current display. If there is none, it continues on the adjacent display and picks the nearest window of the active workspace there. The focus stays if that workspace has no window. Set `focus.crossMonitor` to false to stop at the display edge. From an empty workspace, `movefocus` starts at the display itself.
+
+### Mouse gestures
+
+Hold Alt and drag with the left button to move a window, or with the right button to resize it. Floating windows follow the pointer. A tile dropped on another tile swaps with it. A tile dropped on another display joins the active workspace there. Dropped anywhere else, it returns to its slot. Resizing moves the edges nearest to the pointer. A tile without a split on that side moves the opposite edge. Press Escape to cancel.
+
+An Alt+click without movement still reaches the application, when you release the button. Maximized, fullscreen and ignored windows receive all mouse input. A pause or Game Mode removes the mouse hook.
 
 ```powershell
 .\vdesk-wmctl.exe dispatch workspace 3 --monitor 1
@@ -70,6 +117,8 @@ When a display disconnects, its windows move to the primary display. The visible
 .\vdesk-wmctl.exe workspace remove 10
 .\vdesk-wmctl.exe dispatch movewindow right
 .\vdesk-wmctl.exe dispatch resizewindow right 40
+.\vdesk-wmctl.exe dispatch resizewindow width -50
+.\vdesk-wmctl.exe dispatch closewindow
 .\vdesk-wmctl.exe dispatch togglesplit
 .\vdesk-wmctl.exe dispatch fullscreen
 .\vdesk-wmctl.exe game-mode on
@@ -82,14 +131,26 @@ When a display disconnects, its windows move to the primary display. The visible
 .\vdesk-wmctl.exe subscribe
 ```
 
-`dispatch` is optional. Window commands apply to the foreground client. A terminal can itself be that client. Positive resize distances expand the selected edge in pixels. Negative distances shrink it. Fullscreen uses the monitor rectangle and keeps application chrome. It does not enter an application's exclusive display mode.
+`dispatch` is optional. Window commands apply to the foreground client. A terminal can itself be that client. Positive resize distances expand the selected edge in pixels. Negative distances shrink it. `width` and `height` move the nearest split on either side of the window. A resize stops where a tile would get smaller than its minimum size, and a command that cannot move anything returns an error. Floating windows change size directly and stay inside the work area.
+
+Dragging the edge or corner of a tile with the ordinary Windows controls updates the same splits when you release it. Edges at the border of the workspace have no split, so they return.
+
+`closewindow` sends a normal close request. The application can show a save prompt or refuse. The tile stays until the window is gone. The daemon never ends a process.
+
+Fullscreen uses the monitor rectangle and keeps application chrome. It does not enter an application's exclusive display mode. There is no borderless option. The daemon would have to change the window style of another process, and a crash would leave that style behind.
 
 ## Configuration
 
 Edit `%USERPROFILE%\.config\vdesk-wm\config.json`. The daemon watches the directory, validates changes and keeps the last valid configuration on errors. `status` reports the error.
 
 * `layout` uses `dwindle`. Gaps accept 0 to 256 physical pixels. The default ratio is 0.5. Set `preserveSplit` to false to recompute orientations when the available rectangle changes.
-* `animations` defaults to 120 ms with `easeOutCubic`. Set `enabled` to false to disable it. Workspace changes cancel pending animation frames.
+* `animations` defaults to 120 ms with `easeOutCubic`. Set `enabled` to false to disable it. Workspace changes cancel pending animation frames. Override `enabled` or `durationMs` for one operation with `insert`, `remove`, `move`, `swap`, `resize` or `float`. Missing values come from the defaults. Minimizing, maximizing and fullscreen count as `remove`, and the return as `insert`. Mouse gestures resize without animation. This example stops the animation of keyboard resizing only.
+
+  ```json
+  "animations": { "durationMs": 120, "resize": { "enabled": false } }
+  ```
+* `focus.crossMonitor` lets `movefocus` continue on the adjacent display. It defaults to true.
+* `gestures` has `enabled`, `modifier`, `moveButton` and `resizeButton`. The modifier accepts combinations such as `Ctrl+Alt` and must match exactly. Buttons are `left`, `right`, `middle` and `none`. The mouse hook exists only while gestures are enabled and management is active.
 * `border` uses a click-through overlay with DPI-scaled Windows 11 corners. It uses the window's DWM corner preference and estimates the default radius at 8 DIP. The default width is 2 DIP and the color is `#7AA2F7`.
 * `windowRules` uses the first matching rule. All specified fields must match exactly, ignoring ASCII case. Fields are `exe`, `path`, `class` and `title`. Omitted fields match anything. Actions are `ignore`, `float` and `tile`. Unmatched eligible windows tile. Shell exclusions, elevation checks, configured games and fixed-size constraints take priority.
 * `gameMode.executables` accepts file names or full paths. Listed games always stay out of tiling. Set `autoDetect` to true to suspend management while a listed game has focus. Set `detectFullscreen` to true for a foreground fullscreen heuristic. Manual Game Mode, automatic detection and pause are independent. Resume clears pause. Game Mode off clears manual Game Mode.
