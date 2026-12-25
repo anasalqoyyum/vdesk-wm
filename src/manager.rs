@@ -1,11 +1,11 @@
-use crate::platform::*;
+use crate::{platform::*, pointer::*};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::mpsc::SyncSender,
+    sync::{Arc, Mutex, mpsc::SyncSender},
     time::{Duration, Instant},
 };
-use vdesk_wm::{config::*, ipc::*, layout::*, screen::*, state::*, visibility::*};
+use vdesk_wm::{config::*, gesture::*, ipc::*, layout::*, screen::*, state::*, visibility::*};
 use windows_sys::Win32::{
     Foundation::*,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -15,6 +15,8 @@ use windows_sys::Win32::{
 pub const RESPONDED: u32 = WM_APP + 7;
 pub const SETTLE: usize = 6;
 pub const RESTORE: usize = 5;
+/// Follows the pointer during a gesture.
+pub const FOLLOW: usize = 7;
 /// Longest wait for revealed windows during a switch.
 const REVEAL: Duration = Duration::from_millis(60);
 /// Stops asking for minimum sizes in one refresh after this long.
@@ -31,6 +33,32 @@ unsafe extern "system" fn responded(h: HWND, _: u32, host: usize, _: isize) {
 struct Reveal {
     tries: u8,
     hidden: bool,
+}
+/// What a refresh reacts to. It selects the animation.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Change {
+    Instant,
+    Event,
+    Op(Op),
+}
+/// A window that the user holds. The manager leaves its position alone.
+struct Drag {
+    id: usize,
+    /// Bounds of a tile before Windows started to move or resize it.
+    start: Option<Rect>,
+}
+/// A move or resize with the configured modifier and button.
+struct Gesture {
+    id: usize,
+    kind: Kind,
+    origin: Point,
+    start: Rect,
+    minimum: (i32, i32),
+    sides: Vec<&'static str>,
+    /// The tree before a tile resize.
+    tree: Option<Tree>,
+    tiled: bool,
+    applied: Point,
 }
 struct Motion {
     id: usize,
@@ -50,11 +78,18 @@ pub struct Manager {
     launched: Instant,
     /// Monitor of the last selected empty workspace, while the host window has the focus.
     empty: Option<String>,
-    keys: HashMap<i32, String>,
+    keys: HashMap<i32, Task>,
     conflicts: Vec<String>,
     border: BorderWindow,
     motions: Vec<Motion>,
     start: Instant,
+    /// Animation time of the last layout change. Corrections of that layout use it again.
+    duration: u64,
+    drag: Option<Drag>,
+    gesture: Option<Gesture>,
+    pointer: Option<Pointer>,
+    /// Why the last shortcut or launch failed.
+    failure: Arc<Mutex<Option<String>>>,
     pub listeners: Vec<SyncSender<Reply>>,
     last: Value,
     pub error: Option<String>,
@@ -69,6 +104,13 @@ fn guid(id: u128) -> windows::core::GUID {
 }
 fn wh(id: usize) -> windows::Win32::Foundation::HWND {
     windows::Win32::Foundation::HWND(id as _)
+}
+fn activate(id: usize) -> Reply {
+    if focus(id) {
+        Ok(json!(true))
+    } else {
+        Err("Windows denied the activation".into())
+    }
 }
 impl Manager {
     pub fn new(hwnd: HWND, c: Config) -> Result<Self, String> {
@@ -89,6 +131,11 @@ impl Manager {
             border: BorderWindow::new(),
             motions: vec![],
             start: Instant::now(),
+            duration: 0,
+            drag: None,
+            gesture: None,
+            pointer: None,
+            failure: Arc::default(),
             listeners: vec![],
             last: Value::Null,
             error: None,
@@ -108,12 +155,6 @@ impl Manager {
         if self.config.workspaces.mode != c.workspaces.mode {
             return Err("workspace mode change requires restart".into());
         }
-        let mut seen = HashSet::new();
-        for (key, cmd) in c.keys() {
-            if !valid(&cmd) || !seen.insert(hotkey(&key)?) {
-                return Err(format!("invalid or duplicate binding {key} = {cmd}"));
-            }
-        }
         let startup_changed = first || self.config.launch_at_login != c.launch_at_login;
         if startup_changed {
             startup(c.launch_at_login)?
@@ -130,6 +171,7 @@ impl Manager {
         if !self.native() && c.workspaces.count != self.config.workspaces.count {
             self.state.resize(c.workspaces.count)
         }
+        self.cancel_gesture();
         self.config = c;
         self.register();
         Ok(())
@@ -143,7 +185,7 @@ impl Manager {
         let result = config.and_then(|c| self.configure(c, false));
         self.error = result.clone().err();
         result?;
-        self.refresh(false);
+        self.refresh(Change::Instant);
         Ok(json!(true))
     }
     fn register(&mut self) {
@@ -152,25 +194,46 @@ impl Manager {
                 UnregisterHotKey(self.hwnd, id);
             }
             self.conflicts.clear();
-            for (i, (key, cmd)) in self.config.keys().into_iter().enumerate() {
-                if self.stopped() && cmd != "game-mode toggle" {
+            for key in self.config.hotkeys().unwrap_or_default() {
+                if self.stopped() && !key.task.resumes() {
                     continue;
                 }
-                let (mods, vk) = hotkey(&key).unwrap();
-                let n = i as i32 + 1;
-                if RegisterHotKey(self.hwnd, n, mods, vk) == 0 {
-                    self.conflicts.push(key);
+                let id = key.shortcut.id();
+                let mods = key.shortcut.mods | if key.repeat { 0 } else { MOD_NOREPEAT };
+                if RegisterHotKey(self.hwnd, id, mods, key.shortcut.key) == 0 {
+                    self.conflicts.push(key.name);
                 } else {
-                    self.keys.insert(n, cmd);
+                    self.keys.insert(id, key.task);
                 }
             }
         }
+        let g = &self.config.gestures;
+        let wanted =
+            g.enabled && (g.move_button, g.resize_button) != (Button::Disabled, Button::Disabled);
+        let settings = g.modifiers().ok().filter(|_| wanted && !self.stopped());
+        let buttons = Buttons {
+            movement: g.move_button,
+            resize: g.resize_button,
+        };
+        if settings.is_some() && self.pointer.is_none() {
+            self.pointer = Some(Pointer::new(self.hwnd))
+        }
+        if let Some(p) = &self.pointer {
+            p.configure(settings.map(|mods| (mods, buttons)))
+        }
     }
-    pub fn shortcut(&mut self, n: i32) {
-        if let Some(s) = self.keys.get(&n).cloned()
-            && let Err(e) = self.command(&s, None)
-        {
-            self.error = Some(e)
+    pub fn shortcut(&mut self, id: i32) {
+        let Some(task) = self.keys.get(&id).cloned() else {
+            return;
+        };
+        *self.failure.lock().unwrap() = None;
+        match task {
+            Task::Command(s) => {
+                if let Err(e) = self.command(&s, None) {
+                    *self.failure.lock().unwrap() = Some(format!("{s}: {e}"))
+                }
+            }
+            Task::Launch { program, args } => launch(program, args, self.failure.clone()),
         }
     }
     fn key(&self, m: &Monitor) -> Key {
@@ -213,7 +276,7 @@ impl Manager {
     }
     pub fn responded(&mut self, id: usize) {
         if self.stalled.remove(&id) {
-            self.refresh(true);
+            self.refresh(Change::Event);
             unsafe {
                 SetTimer(self.hwnd, SETTLE, 100, None);
             }
@@ -326,6 +389,7 @@ impl Manager {
                 *n = current
             }
         }
+        let held = self.held();
         let ids = windows();
         for id in self.state.clients.keys().copied().collect::<Vec<_>>() {
             let w = &self.state.clients[&id];
@@ -402,6 +466,7 @@ impl Manager {
                 if let Some(m) = at
                     && m.id != w.key.0
                     && !w.moving
+                    && held != Some(id)
                 {
                     let (key, work) = (self.key(m), m.work);
                     self.assign(id, key, work)
@@ -434,8 +499,9 @@ impl Manager {
                     && self.displays.iter().any(|m| fullscreen(fg, m))
                     && inspect(fg, &self.config, false).is_some())
     }
-    pub fn refresh(&mut self, animate: bool) {
+    pub fn refresh(&mut self, change: Change) {
         let old = self.stopped();
+        let tiled = self.state.tiled();
         let displays = monitors();
         if !displays
             .iter()
@@ -463,7 +529,10 @@ impl Manager {
             self.register()
         }
         if self.stopped() {
-            self.cancel();
+            self.cancel_gesture();
+            self.drag = None;
+            // Suspension must not leave a window halfway.
+            self.finish();
             self.border.draw(0, &self.config.border);
             return;
         }
@@ -471,7 +540,16 @@ impl Manager {
         if self.restore_maximized(startup) && startup {
             return;
         }
-        let instant = startup || !animate || old || active != self.state.active;
+        let clients = &self.state.clients;
+        self.drag.take_if(|d| !clients.contains_key(&d.id));
+        if self
+            .gesture
+            .as_ref()
+            .is_some_and(|g| !clients.contains_key(&g.id))
+        {
+            self.cancel_gesture()
+        }
+        let instant = startup || change == Change::Instant || old || active != self.state.active;
         let mut targets = vec![];
         let mut focus_targets = vec![];
         let probes = Instant::now();
@@ -545,15 +623,42 @@ impl Manager {
                 }
             }
         }
-        self.position(targets, !instant);
+        let now = self.state.tiled();
+        let op = match change {
+            Change::Op(op) => Some(op),
+            _ if now.difference(&tiled).next().is_some() => Some(Op::Insert),
+            _ if tiled.difference(&now).next().is_some() => Some(Op::Remove),
+            _ => None,
+        };
+        let same = targets.iter().all(|(id, r)| {
+            let goal = &self.state.clients[id].goal;
+            goal.as_ref().is_some_and(|g| g.target == *r)
+        });
+        let duration = if instant {
+            0
+        } else {
+            let last = same.then_some(self.duration);
+            self.config.animations.transition(op, last)
+        };
+        self.position(targets, duration);
         for id in focus_targets {
             if self.state.clients.contains_key(&id)
                 && visible(id)
                 && !minimized(id)
                 && cloaked(id) == Some(0)
             {
-                focus(id)
+                focus(id);
             }
+        }
+        if let Some(p) = &self.pointer {
+            let clients = &self.state.clients;
+            let ready = clients.iter().filter(|(id, w)| {
+                self.state.is_active(&w.key)
+                    && w.full.is_none()
+                    && !w.maximal
+                    && !self.stalled.contains(id)
+            });
+            p.publish(ready.map(|(&id, _)| id).collect())
         }
         self.draw();
         let data = self.workspaces();
@@ -603,8 +708,270 @@ impl Manager {
         }
         self.motions.clear()
     }
-    fn position(&mut self, targets: Vec<(usize, Rect)>, animate: bool) {
-        let a = &self.config.animations;
+    /// Ends an animation at its final layout.
+    fn finish(&mut self) {
+        for m in std::mem::take(&mut self.motions) {
+            place(m.id, m.end)
+        }
+        self.cancel()
+    }
+    fn held(&self) -> Option<usize> {
+        let gesture = self.gesture.as_ref();
+        let gesture = gesture.filter(|g| !g.tiled || g.kind == Kind::Move);
+        gesture.map(|g| g.id).or(self.drag.as_ref().map(|d| d.id))
+    }
+    /// Where a window is, or where a running layout change puts it.
+    fn frame(&self, id: usize) -> Rect {
+        let tile = self.state.clients.get(&id).filter(|w| w.tiled);
+        tile.and_then(|w| w.goal.as_ref())
+            .map_or_else(|| bounds(id).1, |g| g.target)
+    }
+    fn area(&self, key: &Key) -> Option<Rect> {
+        let m = self.displays.iter().find(|m| m.id == key.0)?;
+        Some(m.work.inset(self.config.layout.outer_gap))
+    }
+    /// Places one workspace at once, without looking for other changes.
+    fn relayout(&mut self, key: &Key, area: Rect) {
+        // Animations on other displays must not stop halfway.
+        self.finish();
+        let targets = self.state.arrange(key, area, &self.config.layout);
+        self.position(targets, 0)
+    }
+    /// Windows started to move or resize a window.
+    pub fn drag_start(&mut self, id: usize, now: Rect) {
+        if self.stopped() || self.gesture.is_some() {
+            return;
+        }
+        let Some(w) = self.state.clients.get_mut(&id) else {
+            return;
+        };
+        if !w.tiled {
+            w.goal = None
+        }
+        let start = w.tiled.then_some(now);
+        self.motions.retain(|m| m.id != id);
+        self.drag = Some(Drag { id, start })
+    }
+    /// Keeps a native resize of a tile in the tree. Everything else returns to its slot.
+    pub fn drag_end(&mut self) {
+        let mut change = Change::Event;
+        if let Some(d) = self.drag.take()
+            && let Some(start) = d.start
+            && let Some(w) = self.state.clients.get(&d.id)
+            && w.tiled
+            && Self::usable(d.id)
+            && !zoomed(d.id)
+            && let Some(area) = self.area(&w.key)
+        {
+            let now = bounds(d.id).1;
+            let sides = start.resized(now);
+            change = Change::Op(Op::Move);
+            if !sides.is_empty() {
+                let l = &self.config.layout;
+                self.state.drag_tile(d.id, area, l, now, &sides);
+                // A long drag can cover another display. The tile stays on this one.
+                self.state.clients.get_mut(&d.id).unwrap().moving = true;
+                change = Change::Op(Op::Resize)
+            }
+        }
+        self.refresh(change)
+    }
+    pub fn gesture_signals(&mut self) {
+        while let Some(signal) = self
+            .pointer
+            .as_ref()
+            .and_then(|p| p.signals.try_recv().ok())
+        {
+            match signal {
+                Signal::Start { id, kind, origin } => {
+                    self.revert_gesture();
+                    if !self.start_gesture(id, kind, origin)
+                        && let Some(p) = &self.pointer
+                    {
+                        p.cancel()
+                    }
+                }
+                Signal::End(at) => self.end_gesture(at),
+                Signal::Click(_) => {}
+            }
+        }
+    }
+    fn start_gesture(&mut self, id: usize, kind: Kind, origin: Point) -> bool {
+        if self.stopped() || self.stalled.contains(&id) || self.reveals.contains_key(&id) {
+            return false;
+        }
+        let Some(w) = self.state.clients.get(&id) else {
+            return false;
+        };
+        if !self.state.is_active(&w.key) || !Self::usable(id) || zoomed(id) || w.full.is_some() {
+            return false;
+        }
+        let (tiled, key) = (w.tiled, w.key.clone());
+        let Some(area) = self.area(&key) else {
+            return false;
+        };
+        self.finish();
+        let start = self.frame(id);
+        let (mut sides, mut tree, mut size) = (vec![], None, (0, 0));
+        if kind == Kind::Resize {
+            let grip = start.grip(origin);
+            if tiled {
+                sides = self.state.handles(id, area, &self.config.layout, grip);
+                tree = self.state.spaces.get(&key).map(|s| s.tree.clone())
+            } else {
+                let Some(found) = minimum(id) else {
+                    self.stall(id);
+                    return false;
+                };
+                size = found;
+                sides = grip.into()
+            }
+        }
+        if !tiled {
+            self.state.clients.get_mut(&id).unwrap().goal = None
+        }
+        self.gesture = Some(Gesture {
+            id,
+            kind,
+            origin,
+            start,
+            minimum: size,
+            sides,
+            tree,
+            tiled,
+            applied: origin,
+        });
+        mask();
+        if foreground() != id {
+            focus(id);
+        }
+        unsafe {
+            SetTimer(self.hwnd, FOLLOW, 10, None);
+        }
+        true
+    }
+    pub fn follow(&mut self) {
+        if self.gesture.is_some() && escape() {
+            let id = self.gesture.as_ref().map(|g| g.id);
+            self.cancel_gesture();
+            // Alt+Escape also sends the window behind the others.
+            id.map(focus);
+            return;
+        }
+        if let Some(p) = &self.pointer {
+            let at = p.point();
+            self.apply_gesture(at)
+        }
+    }
+    fn apply_gesture(&mut self, at: Point) {
+        let Some(g) = self.gesture.as_mut().filter(|g| g.applied != at) else {
+            return;
+        };
+        g.applied = at;
+        let d = (at.0 - g.origin.0, at.1 - g.origin.1);
+        let id = g.id;
+        if g.kind == Kind::Move {
+            return slide(id, g.start.x + d.0, g.start.y + d.1);
+        }
+        let pull = |r: Rect, side: &&str| r.pull(side, d, g.minimum);
+        let to = g.sides.iter().fold(g.start, pull);
+        if !g.tiled {
+            return place(id, to);
+        }
+        let sides = g.sides.clone();
+        if let Some(w) = self.state.clients.get(&id).filter(|w| w.tiled)
+            && let key = w.key.clone()
+            && let Some(area) = self.area(&key)
+            && self
+                .state
+                .drag_tile(id, area, &self.config.layout, to, &sides)
+        {
+            self.relayout(&key, area)
+        }
+    }
+    fn release_gesture(&mut self) -> Option<Gesture> {
+        unsafe {
+            KillTimer(self.hwnd, FOLLOW);
+        }
+        self.gesture.take()
+    }
+    fn end_gesture(&mut self, at: Point) {
+        self.apply_gesture(at);
+        let Some(g) = self.release_gesture() else {
+            return;
+        };
+        if !g.tiled || !self.state.clients.get(&g.id).is_some_and(|w| w.tiled) {
+            return self.refresh(Change::Event);
+        }
+        if g.kind == Kind::Resize {
+            // Every step placed the tiles already.
+            return self.refresh(Change::Event);
+        }
+        let change = Change::Op(self.drop_tile(g.id, at));
+        self.refresh(change)
+    }
+    /// Swaps a tile with the one under the pointer, or moves it to the display there.
+    fn drop_tile(&mut self, id: usize, at: Point) -> Op {
+        let from = self.state.clients[&id].key.clone();
+        let display = self.displays.iter().find(|m| m.full.contains(at)).cloned();
+        let to = display.as_ref().map_or(from.clone(), |m| self.key(m));
+        let mut others = self.state.members(&to);
+        others.retain(|&i| i != id && self.state.clients[&i].tiled && self.frame(i).contains(at));
+        let mut op = Op::Move;
+        if to == from {
+            if let (Some(&other), Some(space)) = (others.first(), self.state.spaces.get_mut(&from))
+            {
+                space.tree.swap(id, other);
+                op = Op::Swap
+            }
+        } else if let Some(m) = display {
+            self.assign(id, to.clone(), m.work);
+            if let Some(&other) = others.first() {
+                // The new tile splits the focused one.
+                self.state.spaces.entry(to).or_default().focus = other
+            }
+        }
+        self.state.clients.get_mut(&id).unwrap().moving = true;
+        op
+    }
+    /// Returns the window to where the gesture started.
+    fn revert_gesture(&mut self) {
+        let Some(g) = self.release_gesture() else {
+            return;
+        };
+        let Some(w) = self.state.clients.get(&g.id) else {
+            return;
+        };
+        if let Some(tree) = g.tree {
+            let key = w.key.clone();
+            if let Some(area) = self.area(&key)
+                && let Some(space) = self.state.spaces.get_mut(&key)
+                && space.tree.matches(&tree)
+            {
+                space.tree = tree;
+                self.relayout(&key, area)
+            }
+        } else if !self.stalled.contains(&g.id) {
+            place(g.id, if w.tiled { self.frame(g.id) } else { g.start })
+        }
+    }
+    pub fn cancel_gesture(&mut self) {
+        if self.gesture.is_some()
+            && let Some(p) = &self.pointer
+        {
+            p.cancel()
+        }
+        self.revert_gesture()
+    }
+    /// A layout command replaces what the pointer was doing.
+    fn interrupt(&mut self) {
+        if let Some(d) = &mut self.drag {
+            d.start = None
+        }
+        self.cancel_gesture()
+    }
+    fn position(&mut self, targets: Vec<(usize, Rect)>, duration: u64) {
+        let held = self.held();
         let mut motions = vec![];
         for (id, end) in targets {
             let start = bounds(id).1;
@@ -613,12 +980,12 @@ impl Manager {
             if goal.aim(end, start)
                 && !self.stalled.contains(&id)
                 && !self.reveals.contains_key(&id)
+                && held != Some(id)
             {
                 motions.push(Motion { id, start, end })
             }
         }
-        let animate = animate && a.enabled && a.duration_ms > 0;
-        if animate
+        if duration > 0
             && !motions.is_empty()
             && motions.len() == self.motions.len()
             && motions
@@ -628,7 +995,8 @@ impl Manager {
             return;
         }
         self.cancel();
-        if animate && !motions.is_empty() {
+        self.duration = duration;
+        if duration > 0 && !motions.is_empty() {
             self.motions = motions;
             self.start = Instant::now();
             unsafe {
@@ -672,9 +1040,14 @@ impl Manager {
                 }
             }
         }
+        let held = self.held();
         for m in self.displays.clone() {
             for id in self.state.members(&self.key(&m)) {
-                if self.stalled.contains(&id) || self.reveals.contains_key(&id) || !visible(id) {
+                if held == Some(id)
+                    || self.stalled.contains(&id)
+                    || self.reveals.contains_key(&id)
+                    || !visible(id)
+                {
                     continue;
                 }
                 let w = self.state.clients.get_mut(&id).unwrap();
@@ -700,7 +1073,12 @@ impl Manager {
                         place(id, target);
                         again = true
                     }
-                    Outcome::Done | Outcome::Refused => w.moving = false,
+                    Outcome::Done | Outcome::Refused => {
+                        w.moving = false;
+                        if !w.tiled {
+                            w.goal = None
+                        }
+                    }
                 }
             }
         }
@@ -710,16 +1088,14 @@ impl Manager {
             }
         }
         if changed {
-            self.refresh(true)
+            self.refresh(Change::Event)
         }
     }
     pub fn tick(&mut self) {
         if self.motions.is_empty() {
             return;
         }
-        let t = (self.start.elapsed().as_secs_f32() * 1000.
-            / self.config.animations.duration_ms as f32)
-            .min(1.);
+        let t = (self.start.elapsed().as_secs_f32() * 1000. / self.duration as f32).min(1.);
         let f = |a: i32, b: i32| b + ((a - b) as f32 * (1. - t).powi(3)).round() as i32;
         let positions: Vec<_> = self
             .motions
@@ -806,15 +1182,17 @@ impl Manager {
     }
     fn refocus(&mut self, key: &Key) {
         if let Some(id) = self.state.preferred(key, Self::usable) {
-            focus(id)
+            focus(id);
         } else if !self.native() {
             // Otherwise Windows can activate another monitor, and the next command acts there.
             self.empty = Some(key.0.clone());
-            focus(self.hwnd as _)
+            focus(self.hwnd as _);
         }
     }
     fn switch(&mut self, m: &Monitor, n: usize, moving: bool, id: usize) -> Result<(), String> {
         self.cancel();
+        self.cancel_gesture();
+        self.drag = None;
         let follow = !moving || self.config.workspaces.follow_moved_window;
         if self.native() {
             if n > self.desktops.len() && !self.config.workspaces.create_on_demand {
@@ -848,7 +1226,7 @@ impl Manager {
             {
                 self.reveal(&[next]);
                 if visible(next) {
-                    focus(next)
+                    focus(next);
                 }
             }
             let mut hidden = vec![];
@@ -860,7 +1238,7 @@ impl Manager {
                     hidden.push(i)
                 } else if visible(i) {
                     self.reveal(&hidden);
-                    self.refresh(false);
+                    self.refresh(Change::Instant);
                     return Err(format!("cannot hide window {i}"));
                 }
             }
@@ -871,12 +1249,12 @@ impl Manager {
                 self.state.active.insert(m.id.clone(), n as u128);
             }
         }
-        self.refresh(false);
+        self.refresh(Change::Instant);
         if let Some(e) = &self.backend {
             return Err(e.clone());
         }
         if moving && follow {
-            focus(id)
+            focus(id);
         } else {
             self.refocus(&self.key(m))
         }
@@ -904,6 +1282,9 @@ impl Manager {
                     "pause": self.pause,
                     "suspended": self.stopped(),
                     "hotkeyConflicts": self.conflicts,
+                    "resumeShortcut": self.keys.values().any(Task::resumes),
+                    "shortcutError": *self.failure.lock().unwrap(),
+                    "gestures": self.pointer.as_ref().map_or("off", Pointer::status),
                     "error": self.error,
                     "backendError": self.backend,
                     "tray": self.config.show_tray_icon,
@@ -941,7 +1322,7 @@ impl Manager {
                 } else {
                     self.pause.paused = cmd == "pause";
                 }
-                self.refresh(false);
+                self.refresh(Change::Instant);
                 self.register();
                 return Ok(json!(self.pause));
             }
@@ -965,7 +1346,7 @@ impl Manager {
             } else {
                 self.state.create(&m.id)?
             }
-            self.refresh(false);
+            self.refresh(Change::Instant);
             return Ok(self.workspaces());
         }
         if cmd == "workspace" && arg == "remove" {
@@ -981,7 +1362,7 @@ impl Manager {
             } else {
                 self.state.remove(&m.id, n)?
             }
-            self.refresh(false);
+            self.refresh(Change::Instant);
             return Ok(self.workspaces());
         }
         if cmd == "workspace" {
@@ -990,18 +1371,25 @@ impl Manager {
         }
         let ids = self.available(&key);
         if matches!(cmd, "focusnext" | "focusprev") {
-            if ids.is_empty() {
-                return Err("empty workspace".into());
-            }
-            let i = ids.iter().position(|i| *i == id).map_or(0, |i| {
-                if cmd == "focusnext" {
-                    (i + 1) % ids.len()
-                } else {
-                    (i + ids.len() - 1) % ids.len()
-                }
-            });
-            focus(ids[i]);
-            return Ok(json!(true));
+            let next = cycle(&ids, id, cmd == "focusnext").ok_or("empty workspace")?;
+            return activate(next);
+        }
+        if cmd == "movefocus" {
+            // An empty workspace has no focused client. Start from its display.
+            let from = if ids.is_empty() {
+                m.work
+            } else if ids.contains(&id) {
+                self.frame(id)
+            } else {
+                return Err("no focused client on this monitor".into());
+            };
+            let windows = |m: &Monitor| {
+                let ids = self.available(&self.key(m)).into_iter();
+                ids.map(|id| (id, self.frame(id))).collect()
+            };
+            let cross = self.config.focus.cross_monitor;
+            let next = directional(from, arg, &m, &self.displays, cross, windows);
+            return activate(next.ok_or("no neighbor")?);
         }
         if cmd == "focusmonitor" || cmd == "movetomonitor" {
             let dest = self
@@ -1023,6 +1411,7 @@ impl Manager {
                 return Err("restore the window before moving monitors".into());
             }
             let to = dest.work;
+            self.interrupt();
             let now = bounds(id).1;
             let r = Rect {
                 x: now.x - m.work.x + to.x,
@@ -1034,12 +1423,21 @@ impl Manager {
             let w = self.state.clients.get_mut(&id).unwrap();
             w.moving = true;
             w.goal = Some(Goal::new(r));
-            self.refresh(true);
+            self.refresh(Change::Op(Op::Move));
             return Ok(json!(true));
         }
         if !ids.contains(&id) {
             return Err("no focused client on this monitor".into());
         }
+        if cmd == "closewindow" {
+            if process(id).is_none_or(|(pid, _)| pid != self.state.clients[&id].pid) {
+                return Err("no access to the focused window".into());
+            }
+            // The tile stays until the window is gone, so a canceled prompt changes nothing.
+            return close(id).map(|_| json!(true));
+        }
+        self.interrupt();
+        let mut change = Change::Event;
         let area = m.work.inset(self.config.layout.outer_gap);
         let gap = self.config.layout.inner_gap;
         match cmd {
@@ -1049,10 +1447,17 @@ impl Manager {
             }
             "togglefloating" => {
                 let w = self.state.clients.get_mut(&id).unwrap();
+                if w.full.is_some() {
+                    return Err("leave fullscreen before changing the floating state".into());
+                }
                 w.float = !w.float;
+                w.goal = None;
                 if w.float {
                     place(id, w.original)
+                } else if !zoomed(id) {
+                    w.original = bounds(id).1
                 }
+                change = Change::Op(Op::Float)
             }
             "fullscreen" => {
                 let w = self.state.clients.get_mut(&id).unwrap();
@@ -1068,60 +1473,79 @@ impl Manager {
                     place(id, m.full)
                 }
             }
-            "togglesplit" | "resizewindow" => {
-                if !self
+            "togglesplit" => {
+                let space = self
                     .state
                     .spaces
                     .get_mut(&key)
-                    .ok_or("inactive workspace")?
-                    .tree
-                    .change(
-                        id,
-                        area,
-                        gap,
-                        arg,
-                        args.get(2).map_or(0, |s| s.parse().unwrap()),
-                    )
-                {
+                    .ok_or("inactive workspace")?;
+                if !space.tree.toggle(id) {
                     return Err("no matching split".into());
                 }
             }
-            "movefocus" | "movewindow" | "swapwindow" => {
-                let r = bounds(id).1;
-                let other = ids
-                    .into_iter()
-                    .filter(|i| cmd == "movefocus" || self.state.clients[i].tiled)
-                    .filter_map(|i| r.distance(bounds(i).1, arg).map(|d| (d, i)))
-                    .min()
-                    .ok_or("no neighbor")?
-                    .1;
-                if cmd == "movefocus" {
-                    focus(other);
-                    return Ok(json!(true));
-                }
-                if !self.state.clients[&id].tiled {
-                    return Err("focused window is floating".into());
-                }
-                let t = &mut self.state.spaces.get_mut(&key).unwrap().tree;
-                if cmd == "swapwindow" {
-                    t.swap(id, other)
+            "resizewindow" => {
+                let delta = args[2].parse().unwrap();
+                let w = &self.state.clients[&id];
+                if w.tiled {
+                    let l = &self.config.layout;
+                    self.state.resize_tile(id, area, l, arg, delta)?
+                } else if w.full.is_some() || w.maximal || zoomed(id) {
+                    return Err("restore the window before resizing it".into());
                 } else {
-                    t.remove(id);
-                    t.insert(id, other, area, self.config.layout.default_split_ratio, gap);
-                    if matches!(arg, "left" | "up") {
-                        t.swap(id, other)
-                    }
+                    return self.resize_float(id, arg, delta, m.work);
                 }
+                change = Change::Op(Op::Resize)
+            }
+            "movewindow" | "swapwindow" => {
+                if !self.state.clients[&id].tiled {
+                    return Err("focused window is not tiled".into());
+                }
+                let tiles = ids.into_iter().filter(|i| self.state.clients[i].tiled);
+                let tiles: Vec<_> = tiles.map(|i| (i, self.frame(i))).collect();
+                let other = nearest(self.frame(id), arg, tiles).ok_or("no neighbor")?;
+                let t = &mut self.state.spaces.get_mut(&key).unwrap().tree;
+                change = Change::Op(if cmd == "swapwindow" {
+                    t.swap(id, other);
+                    Op::Swap
+                } else {
+                    let ratio = self.config.layout.default_split_ratio;
+                    t.shift(id, other, arg, area, ratio, gap);
+                    Op::Move
+                })
             }
             _ => return Err("unsupported command".into()),
         }
-        self.refresh(true);
+        self.refresh(change);
+        Ok(json!(true))
+    }
+    fn resize_float(&mut self, id: usize, side: &str, delta: i32, work: Rect) -> Reply {
+        if self.stalled.contains(&id) {
+            return Err("window does not respond".into());
+        }
+        let Some(size) = minimum(id) else {
+            self.stall(id);
+            return Err("window does not respond".into());
+        };
+        let w = self.state.clients.get_mut(&id).unwrap();
+        // A held key can repeat before the window handled the previous size.
+        let now = w.goal.as_ref().map_or_else(|| bounds(id).1, |g| g.target);
+        let next = now.adjust(side, delta, size, work);
+        if next == now {
+            return Err("size limit reached".into());
+        }
+        w.goal = Some(Goal::new(next));
+        place(id, next);
+        unsafe {
+            SetTimer(self.hwnd, SETTLE, 100, None);
+        }
         Ok(json!(true))
     }
 }
 impl Drop for Manager {
     fn drop(&mut self) {
         self.cancel();
+        self.revert_gesture();
+        self.pointer = None;
         for id in self.keys.keys() {
             unsafe {
                 UnregisterHotKey(self.hwnd, *id);

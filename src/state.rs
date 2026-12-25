@@ -2,7 +2,7 @@ use crate::{
     config::{Action, Layout},
     layout::{Rect, Tree},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const LIMIT: usize = 64;
 /// Monitor ID and workspace. The second part is a number, or a desktop GUID in native mode.
@@ -260,6 +260,99 @@ impl State {
             w.goal = None
         }
     }
+    /// Resizes a tiled window. Stops where a tile would get smaller than its minimum size.
+    pub fn resize_tile(
+        &mut self,
+        id: usize,
+        area: Rect,
+        l: &Layout,
+        side: &str,
+        delta: i32,
+    ) -> Result<(), String> {
+        let small = |id: usize, r: Rect| {
+            let (w, h) = self.clients[&id].minimum;
+            r.w < w || r.h < h
+        };
+        let key = &self.clients[&id].key;
+        let space = self.spaces.get_mut(key).ok_or("inactive workspace")?;
+        let mut tree = space.tree.clone();
+        let minimum = |id: usize| self.clients[&id].minimum;
+        let moved = tree
+            .resize(id, area, l.inner_gap, side, delta, &minimum)
+            .ok_or("no matching split")?;
+        // Without preserveSplit the new shape can turn a nested split.
+        let turned = !l.preserve_split
+            && tree
+                .arrange(area, l.inner_gap, false)
+                .into_iter()
+                .any(|(id, r)| small(id, r));
+        if !moved || turned {
+            return Err("size limit reached".into());
+        }
+        space.tree = tree;
+        Ok(())
+    }
+    /// Moves the given edges of a tile to the same edges of `to`. Edges without a split stay.
+    pub fn drag_tile(
+        &mut self,
+        id: usize,
+        area: Rect,
+        l: &Layout,
+        to: Rect,
+        sides: &[&str],
+    ) -> bool {
+        let mut moved = false;
+        for side in sides {
+            let key = &self.clients[&id].key;
+            let tile = self
+                .spaces
+                .get_mut(key)
+                .map(|s| s.tree.arrange(area, l.inner_gap, l.preserve_split))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(i, _)| *i == id);
+            let Some((_, tile)) = tile else { return moved };
+            let delta = tile.outward(to, side);
+            moved |= delta != 0 && self.resize_tile(id, area, l, side, delta).is_ok()
+        }
+        moved
+    }
+    /// The edges that follow the pointer. An edge without a split hands over to the opposite one.
+    pub fn handles(
+        &self,
+        id: usize,
+        area: Rect,
+        l: &Layout,
+        grip: [&'static str; 2],
+    ) -> Vec<&'static str> {
+        let Some(space) = self.spaces.get(&self.clients[&id].key) else {
+            return vec![];
+        };
+        let splits = |side: &str| {
+            let mut tree = space.tree.clone();
+            tree.resize(id, area, l.inner_gap, side, 0, &|_| (0, 0))
+                .is_some()
+        };
+        grip.into_iter()
+            .filter_map(|side| {
+                let other = match side {
+                    "left" => "right",
+                    "right" => "left",
+                    "up" => "down",
+                    _ => "up",
+                };
+                [side, other].into_iter().find(|s| splits(s))
+            })
+            .collect()
+    }
+    /// Tiled windows of the visible workspaces.
+    pub fn tiled(&self) -> HashSet<usize> {
+        self.clients
+            .iter()
+            .filter(|(_, w)| w.tiled && self.is_active(&w.key))
+            .map(|(&id, _)| id)
+            .collect()
+    }
     /// Arranges a workspace. A tile smaller than its client's minimum size becomes floating.
     pub fn arrange(&mut self, key: &Key, area: Rect, l: &Layout) -> Vec<(usize, Rect)> {
         let space = self.spaces.entry(key.clone()).or_default();
@@ -316,8 +409,8 @@ mod tests {
         s.arrange(k, AREA, &layout())
     }
     fn resize(s: &mut State, k: &Key, id: usize, delta: i32) {
-        let tree = &mut s.spaces.get_mut(k).unwrap().tree;
-        assert!(tree.change(id, AREA, 0, "right", delta))
+        assert_eq!(s.clients[&id].key, *k);
+        s.resize_tile(id, AREA, &layout(), "right", delta).unwrap()
     }
 
     #[test]
@@ -492,6 +585,89 @@ mod tests {
         assert_eq!((s.active["b"], s.counts["b"]), (3, 6));
         assert!(s.members(&key("b", 3)).is_empty());
         assert!(tiles(&mut s, &key("b", 3)).is_empty());
+    }
+    #[test]
+    fn resizing_never_pushes_a_neighbor_out_of_the_layout() {
+        let mut s = state();
+        let k = key("a", 1);
+        for id in 1..=3 {
+            add(&mut s, id, k.clone());
+            s.clients.get_mut(&id).unwrap().minimum = (300, 200)
+        }
+        for (id, side) in [(1, "width"), (2, "width"), (2, "height"), (3, "height")] {
+            for delta in [50, -50] {
+                while s.resize_tile(id, AREA, &layout(), side, delta).is_ok() {}
+                assert_eq!(tiles(&mut s, &k).len(), 3, "{id} {side} {delta}");
+                assert!(s.clients.values().all(|w| w.tiled && !w.float))
+            }
+        }
+        assert_eq!(
+            s.resize_tile(1, AREA, &layout(), "height", 50),
+            Err("no matching split".into())
+        );
+        // Splits that follow the shape can turn while the size changes.
+        let follow = Layout {
+            preserve_split: false,
+            ..layout()
+        };
+        for delta in [50, -50] {
+            while s.resize_tile(1, AREA, &follow, "width", delta).is_ok() {}
+            assert_eq!(s.arrange(&k, AREA, &follow).len(), 3)
+        }
+    }
+    #[test]
+    fn dragged_edges_survive_retiling_and_workspace_switches() {
+        let mut s = state();
+        let k = key("a", 1);
+        for id in 1..=3 {
+            add(&mut s, id, k.clone());
+            s.clients.get_mut(&id).unwrap().minimum = (300, 200)
+        }
+        // Window 2 fills the upper right quarter.
+        let start = tiles(&mut s, &k)[1].1;
+        let now = start
+            .pull("left", (-120, 70), (0, 0))
+            .pull("down", (-120, 70), (0, 0));
+        let sides = start.resized(now);
+        assert_eq!(sides, ["left", "down"]);
+        assert!(s.drag_tile(2, AREA, &layout(), now, &sides));
+        let after = tiles(&mut s, &k);
+        assert_eq!(after[1].1, now);
+        assert_eq!(after[0].1.w, 680);
+        s.active.insert("a".into(), 2);
+        s.active.insert("a".into(), 1);
+        assert_eq!(tiles(&mut s, &k), after);
+        // An outer edge has no split. A neighbor stops at its minimum size.
+        let outer = now.pull("right", (90, 0), (0, 0));
+        assert!(!s.drag_tile(2, AREA, &layout(), outer, &["right"]));
+        let far = now.pull("left", (-900, 0), (0, 0));
+        assert!(s.drag_tile(2, AREA, &layout(), far, &["left"]));
+        assert_eq!(tiles(&mut s, &k)[0].1.w, 300);
+        s.tile(2, false, AREA, &layout());
+        assert!(!s.drag_tile(2, AREA, &layout(), start, &["left"]));
+    }
+    #[test]
+    fn gestures_hold_the_nearest_movable_edges() {
+        let mut s = state();
+        let k = key("a", 1);
+        add(&mut s, 1, k.clone());
+        let l = layout();
+        assert!(s.handles(1, AREA, &l, ["left", "up"]).is_empty());
+        for id in 2..=3 {
+            add(&mut s, id, k.clone())
+        }
+        // `1 | (2 / 3)`
+        assert_eq!(s.handles(1, AREA, &l, ["left", "up"]), ["right"]);
+        assert_eq!(s.handles(2, AREA, &l, ["right", "up"]), ["left", "down"]);
+        assert_eq!(s.handles(3, AREA, &l, ["left", "up"]), ["left", "up"]);
+        // Each position is absolute, so skipped pointer events do not change the result.
+        let start = tiles(&mut s, &k)[2].1;
+        for d in [(10, -10), (300, 90), (-200, -60)] {
+            let sides = ["left", "up"];
+            let to = sides.iter().fold(start, |r, side| r.pull(side, d, (0, 0)));
+            s.drag_tile(3, AREA, &l, to, &sides);
+            assert_eq!(tiles(&mut s, &k)[2].1, to)
+        }
     }
     #[test]
     fn refused_positions_stop_until_something_changes() {

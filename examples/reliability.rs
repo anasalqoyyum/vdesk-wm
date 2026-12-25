@@ -10,13 +10,13 @@ use std::{
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed},
     time::{Duration, Instant},
 };
-use vdesk_wm::{ipc, layout::Rect, screen::*, visibility::*};
+use vdesk_wm::{ipc, keys, layout::Rect, screen::*, visibility::*};
 use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Dwm::*,
         System::{JobObjects::*, LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcess},
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::w,
 };
@@ -26,6 +26,7 @@ static MIN_H: AtomicI32 = AtomicI32::new(0);
 static STALL_MOVE: AtomicU32 = AtomicU32::new(0);
 static STALL_RESTORE: AtomicU32 = AtomicU32::new(0);
 static REFUSE: AtomicBool = AtomicBool::new(false);
+static KEEP_OPEN: AtomicBool = AtomicBool::new(false);
 static MOVES: AtomicU32 = AtomicU32::new(0);
 const STALL: u32 = WM_APP + 1;
 const SHOW: u32 = WM_APP + 2;
@@ -68,6 +69,8 @@ unsafe extern "system" fn window(h: HWND, msg: u32, w: usize, l: isize) -> isize
             WM_ACTIVATE if w != 0 => {
                 AllowSetForegroundWindow(ASFW_ANY);
             }
+            // A canceled save prompt.
+            WM_CLOSE if KEEP_OPEN.load(Relaxed) => return 0,
             WM_DESTROY => PostQuitMessage(0),
             _ => {}
         }
@@ -121,6 +124,7 @@ fn child(args: &[String]) {
                     "stall-move" => STALL_MOVE.store(n, Relaxed),
                     "stall-restore" => STALL_RESTORE.store(n, Relaxed),
                     "refuse" => REFUSE.store(n != 0, Relaxed),
+                    "keep-open" => KEEP_OPEN.store(n != 0, Relaxed),
                     "min" => {
                         MIN_W.store(n as _, Relaxed);
                         MIN_H.store(n as _, Relaxed)
@@ -628,14 +632,15 @@ fn hung(lab: &Lab) {
         pause(20)
     }
     assert_eq!(frame(&stuck), before.1, "stalled client has not moved");
-    let hotkey = |id: usize, visible_after: bool| {
+    let hotkey = |key: &str, visible_after: bool| {
         let t = Instant::now();
-        unsafe { PostMessageW(host(), WM_HOTKEY, id, 0) };
+        let id = keys::shortcut(key).unwrap().id();
+        unsafe { PostMessageW(host(), WM_HOTKEY, id as _, 0) };
         wait("hotkey effect", || visible(healthy.id) == visible_after);
         t.elapsed().as_secs_f64() * 1000.
     };
-    times.push(("hotkey switch", hotkey(2, false)));
-    times.push(("hotkey return", hotkey(3, true)));
+    times.push(("hotkey switch", hotkey("Alt+Shift+F23", false)));
+    times.push(("hotkey return", hotkey("Alt+Shift+F24", true)));
     for _ in 0..5 {
         times.push(("switch", timed("workspace 2", Some(1))));
         times.push(("return", timed("workspace 1", Some(1))));
@@ -1151,6 +1156,94 @@ fn spaces(lab: &Lab) {
     lab.configure(json!({}));
     println!("spaces: isolation, moves, focus history, bounds and both follow settings passed");
 }
+/// Issues 12, 19, 21 and 31: shortcut conflicts, failed reloads, focus, resizing and closing.
+fn controls(lab: &Lab) {
+    let right = half(1);
+    let a = Fixture::new(60, 60, "a");
+    let b = Fixture::new(90, 90, "b");
+    let other = Fixture::new(right.x + 60, 60, "other");
+    let reserve = |key: &str| {
+        let k = keys::shortcut(key).unwrap();
+        unsafe { RegisterHotKey(null_mut(), k.id(), k.mods, k.key) != 0 }
+    };
+    let release = |key: &str| {
+        let k = keys::shortcut(key).unwrap();
+        unsafe { UnregisterHotKey(null_mut(), k.id()) };
+    };
+    let (resume, normal) = ("Alt+Shift+F22", "Alt+Shift+F23");
+    assert!(reserve(resume) && reserve(normal), "test shortcuts in use");
+    lab.start(0);
+    let status = || call("status", None).unwrap();
+    assert_eq!(status()["hotkeyConflicts"], json!([resume, normal]));
+    assert_eq!(status()["resumeShortcut"], false);
+    call("game-mode on", None).unwrap();
+    assert_eq!(status()["hotkeyConflicts"], json!([resume]));
+    release(resume);
+    release(normal);
+    call("game-mode off", None).unwrap();
+    assert_eq!(status()["hotkeyConflicts"], json!([]));
+    assert_eq!(status()["resumeShortcut"], true);
+    assert!(!reserve(resume) && !reserve(normal));
+    println!("controls: conflicts, CLI fallback and registration after resume passed");
+
+    call("workspace 2", Some(1)).unwrap();
+    wait("hidden", || !visible(a.id) && !visible(b.id));
+    let config = lab.folder.join(".config/vdesk-wm/config.json");
+    std::fs::write(config, r#"{"keybindings":{"Alt++":"quit"}}"#).unwrap();
+    wait("rejected config", || status()["error"].is_string());
+    assert!(!visible(a.id) && !reserve(normal), "last valid settings");
+    lab.configure(json!({}));
+    wait("accepted config", || status()["error"].is_null());
+    call("workspace 1", Some(1)).unwrap();
+    wait("return", || visible(a.id) && visible(b.id));
+    println!("controls: a failed reload kept hidden windows and settings");
+
+    let (first, last) = if frame(&a).x < frame(&b).x {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    last.activate();
+    let far = frame(&other);
+    for (step, expected) in [("right", &other), ("left", last), ("left", first)] {
+        call(&format!("movefocus {step}"), None).unwrap();
+        wait("directional focus", || focused() == expected.id)
+    }
+    assert!(call("movefocus left", None).is_err());
+    assert_eq!(focused(), first.id);
+    assert_eq!((frame(&other), active(1), active(2)), (far, 1, 1));
+    println!("controls: focus crossed displays and returned");
+
+    for f in [first, last] {
+        f.activate();
+        let width = frame(f).w;
+        for step in [50, -50] {
+            for _ in 0..3 {
+                call(&format!("resizewindow width {step}"), None).unwrap();
+            }
+            let expected = if step > 0 { width + 150 } else { width };
+            wait("width", || frame(f).w == expected)
+        }
+    }
+    println!("controls: width steps passed on both sides of a split");
+
+    last.send("keep-open 1");
+    pause(50);
+    let size = frame(first);
+    call("closewindow", None).unwrap();
+    pause(400);
+    assert!(visible(last.id) && client(last).is_some());
+    assert_eq!(frame(first), size, "a refused close keeps the tile");
+    last.send("keep-open 0");
+    last.send("stall 1000");
+    pause(50);
+    assert!(timed("closewindow", None) < 250.);
+    assert!(timed("status", None) < 250.);
+    wait("closed", || client(last).is_none());
+    wait("neighbor fills the workspace", || frame(first).w > size.w);
+    println!("controls: close request, refusal and stalled close passed");
+    lab.quit().unwrap();
+}
 /// Moves off-screen windows on the real displays, including the maximized case.
 fn offscreen(lab: &Lab) {
     let f = Fixture::new(60, 60, "offscreen");
@@ -1242,13 +1335,14 @@ fn main() {
     assert!(!run.status.success(), "disable launch at login first");
     let lab = Lab::new();
     type Scenario = fn(&Lab);
-    let all: [(&str, Scenario); 8] = [
+    let all: [(&str, Scenario); 9] = [
         ("crash", crash),
         ("reuse", reuse),
         ("hung", hung),
         ("removal", removal),
         ("lifecycle", lifecycle),
         ("spaces", spaces),
+        ("controls", controls),
         ("offscreen", offscreen),
         ("desktop", desktop),
     ];

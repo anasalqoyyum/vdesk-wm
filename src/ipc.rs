@@ -210,13 +210,17 @@ pub fn valid(s: &str) -> bool {
             "movefocus" | "movewindow" | "swapwindow" | "focusmonitor" | "movetomonitor",
             "left" | "right" | "up" | "down",
         ] => true,
-        ["resizewindow", "left" | "right" | "up" | "down", n] => n
+        [
+            "resizewindow",
+            "left" | "right" | "up" | "down" | "width" | "height",
+            n,
+        ] => n
             .parse::<i32>()
             .is_ok_and(|x| x != 0 && (-8192..=8192).contains(&x)),
         [
             "status" | "doctor" | "monitors" | "clients" | "workspaces" | "subscribe" | "pause"
             | "resume" | "reload" | "quit" | "focusnext" | "focusprev" | "togglefloating"
-            | "togglesplit" | "fullscreen",
+            | "togglesplit" | "fullscreen" | "closewindow",
         ] => true,
         _ => false,
     }
@@ -227,4 +231,7 @@ fn commands() {
     assert!(!valid("workspace 0"));
     assert!(!valid("workspace 65"));
     assert!(!valid("resizewindow down abc"));
+    assert!(valid("resizewindow width 50") && valid("resizewindow height -50"));
+    assert!(!valid("resizewindow width") && !valid("resizewindow width 0"));
+    assert!(valid("closewindow") && !valid("closewindow 5"));
 }
