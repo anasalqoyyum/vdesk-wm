@@ -13,6 +13,7 @@ cargo test --locked --all-targets
 cargo build --release --locked --bins --examples
 .\target\release\examples\probe.exe
 .\target\release\examples\probe.exe native
+pwsh -NoProfile -File examples/check.ps1 -Border
 pwsh -NoProfile -File examples/check.ps1
 pwsh -NoProfile -File examples/check.ps1 -Native
 ```
@@ -35,6 +36,20 @@ Release build observations with three test windows follow. The CLI measurement i
 | Process CPU time over three idle seconds | No measurable increase in either run |
 
 Short samples cannot establish long-term idle cost or gaming performance. Both daemon runs checked actual frame gaps, a resize with an intermediate frame, swaps, focus cycling, hotkey release and re-registration, automatic and manual Game Mode, single-instance enforcement, tray changes, startup registration and invalid config rollback. The per-monitor test also covered floating, fullscreen state, workspace migration, focus on reveal, display isolation and shutdown restoration.
+
+## Active border
+
+Four layered windows with per-pixel alpha surround the focused window. The top and bottom ones contain the corners. No overlay covers the client area. Each keeps its bitmap and draws again only when its size, corner radius or color changes. A move changes only the window positions.
+
+`check.ps1 -Border` runs only the overlay checks. It changes the focus and resizes, swaps and toggles fullscreen on its own windows. It does not switch workspaces, use the tray or change the Run key. It checks these points at 96 DPI.
+
+* The four parts surround the DWM frame on both displays after a focus change, a resize, a swap and fullscreen.
+* Default, small and square corners produce radii of 8, 4 and 0 pixels. Both contours of a round corner contain partial pixels. Straight and square edges have the exact configured color.
+* The parts are topmost, let clicks through and do not take the focus. They are hidden in fullscreen and Game Mode.
+
+Unit tests cover coverage, symmetry, premultiplied color and geometry from 96 to 192 DPI. Overlays on a scaled display remain untested.
+
+In a separate measurement at 2560 by 1440, resizing one overlay of the full window size took 5.4 ms median. Updating the four parts took 0.76 ms. The parts update one after another, so a frame during a resize can show one edge at its previous position.
 
 ## Reliability scenarios
 
@@ -111,4 +126,4 @@ The `controls` scenario reserves shortcuts in the test process and covers confli
 
 Recovery cannot infer a new application hide request while the window is already hidden by the manager. An application that calls `SW_HIDE` in the instant between the visibility check and the marker can be shown by recovery.
 
-The program uses a single Cargo package. Platform-independent geometry and configuration live in [layout](src/layout.rs) and [config](src/config.rs). [Manager](src/manager.rs) applies state changes to windows. [Platform](src/platform.rs) handles Win32 placement, overlays and shell integration. [Visibility](src/visibility.rs) owns the recovery marker. [State](src/state.rs) holds workspace membership without system calls. [Screen](src/screen.rs) queries displays and queues window moves. The pinned dependency graph uses permissive licenses. Review the lockfile before distributing binaries and include applicable third-party notices.
+The program uses a single Cargo package. Platform-independent geometry, border pixels and configuration live in [layout](src/layout.rs), [border](src/border.rs) and [config](src/config.rs). [Manager](src/manager.rs) applies state changes to windows. [Platform](src/platform.rs) handles Win32 placement, overlays and shell integration. [Visibility](src/visibility.rs) owns the recovery marker. [State](src/state.rs) holds workspace membership without system calls. [Screen](src/screen.rs) queries displays and queues window moves. The pinned dependency graph uses permissive licenses. Review the lockfile before distributing binaries and include applicable third-party notices.
