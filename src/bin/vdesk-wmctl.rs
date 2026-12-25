@@ -22,9 +22,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         "recover" => {
             let _guard = lock()?;
-            let failed = visibility::recover();
-            if failed != 0 {
-                return Err(format!("{failed} windows still hidden").into());
+            let hidden = visibility::recover(std::time::Duration::from_secs(2));
+            if !hidden.is_empty() {
+                return Err(visibility::summary(&hidden).into());
             }
             println!("{{\"recovered\":true}}");
             return Ok(());

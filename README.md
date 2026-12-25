@@ -32,12 +32,20 @@ If the daemon crashes while a workspace is hidden, run this command from the rel
 
 Recovery requires the daemon to be stopped. Startup runs the same recovery. Each hidden window carries a property with its process ID. Windows discards the property when the window is destroyed. Recovery checks that the PID still matches and leaves unmarked windows alone. The daemon keeps no file of window handles. Workspace assignments last for the daemon session.
 
+A window that does not respond keeps its property and a queued request to show itself. `quit` and `recover` name such windows and return a nonzero exit code. The daemon also writes them to `recovery.log` next to the config. `status` lists them under `unresolved` while the daemon runs. Recovery moves a hidden window to the primary display if no connected display contains it.
+
+### Windows that stop responding
+
+The daemon queues moves on each window's own thread and waits at most 20 ms for an answer from a window, or 60 ms for hidden windows to appear. `status` lists silent windows under `stalled`. They keep their tile, and the daemon places them again once they answer. A window that refuses its size gets three more attempts. The daemon then leaves it alone until its target or its bounds change.
+
 ## Workspaces
 
-* `perMonitor` is the default. Each display starts with nine workspaces. The foreground window selects the monitor, with the cursor as a fallback. Use `--monitor 2` to select the second display in `monitors`. A switch hides outgoing windows with `ShowWindowAsync` and restores incoming windows without minimizing them. Other displays keep their own active workspace.
+* `perMonitor` is the default. Each display starts with nine workspaces. The foreground window selects the monitor, with the cursor as a fallback. Use `--monitor 2` to select the second display in `monitors`. A switch hides outgoing windows with `ShowWindowAsync` and restores incoming windows without minimizing them. Other displays keep their own active workspace. After a switch to an empty workspace, commands stay on that display until another window gets the focus.
 * `native` uses real Windows virtual desktops through winvd 0.0.49. Windows switches every display together. Desktop GUIDs identify the trees. Windows controls the transition. The daemon suspends placement if it cannot resolve desktop membership. This mode requires Windows 11 build 26100.2605 or later. Windows updates can break the undocumented COM interfaces.
 
 Set `workspaces.mode` and restart the daemon to change modes. Native mode uses the existing Windows desktop count. Creating or removing a native workspace changes your Windows desktops. Removing one moves its windows to the first other desktop. Per-monitor removal accepts only the last empty, inactive workspace. Numbers start at 1. Creation is capped at 64. Set `createOnDemand` to false to prevent a shortcut from creating missing workspaces. Set `followMovedWindow` to true to switch after moving a window.
+
+When a display disconnects, its windows move to the primary display. The visible workspace joins the visible workspace there. Hidden workspaces keep their number and stay hidden. An empty destination workspace takes over the split ratios. Windows stay on the primary display after a reconnect. The daemon identifies displays by device path, so a new display order does not mix up their workspaces. During Game Mode or pause, the move happens on resume.
 
 ## Controls
 
@@ -95,7 +103,7 @@ The CLI sends one newline-delimited JSON request per connection to `\\.\pipe\vde
 {"command":"workspace 3","monitor":1}
 ```
 
-The server replies with an `Ok` value or an `Err` message. The CLI prints the value as JSON and returns a nonzero exit code on failure. `subscribe` sends a complete workspace snapshot on connection and on changes. Snapshots include display name, work area, number, ID, label, active state and occupancy. Slow subscribers can disconnect and should resubscribe.
+The server replies with an `Ok` value or an `Err` message. The CLI prints the value as JSON and returns a nonzero exit code on failure. `subscribe` sends a complete workspace snapshot on connection and on changes. Snapshots include display name, device path as `display`, work area, number, ID, label, active state and occupancy. Slow subscribers can disconnect and should resubscribe.
 
 Native mode shares Windows desktops with vdesk-bar. A per-monitor bar provider is still pending. The daemon has no bar dependency.
 

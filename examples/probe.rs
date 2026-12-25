@@ -14,6 +14,9 @@ use windows_sys::{
     core::w,
 };
 use winvd::*;
+fn restore(id: usize) -> bool {
+    request_show(id) && reveal(vec![id], Duration::from_millis(60)).is_empty()
+}
 
 struct Fixture(Child, usize);
 impl Drop for Fixture {
