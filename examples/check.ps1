@@ -8,6 +8,13 @@ if ((Get-Item $runKey).GetValue('vdesk-wm') -or (Get-Process vdesk-wm -ErrorActi
 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -Name Probe -Namespace Test -MemberDefinition '[DllImport("user32")] public static extern bool IsWindowVisible(System.IntPtr h);
+[DllImport("user32")] public static extern bool ShowWindowAsync(System.IntPtr h,int cmd);
+[DllImport("user32")] public static extern bool IsZoomed(System.IntPtr h);
+[DllImport("user32")] public static extern System.IntPtr FindWindow(string cls,string title);
+[DllImport("user32")] public static extern int GetWindowRgn(System.IntPtr h,System.IntPtr region);
+[DllImport("gdi32")] public static extern System.IntPtr CreateRectRgn(int x,int y,int right,int bottom);
+[DllImport("gdi32")] public static extern bool PtInRegion(System.IntPtr region,int x,int y);
+[DllImport("gdi32")] public static extern bool DeleteObject(System.IntPtr region);
 [DllImport("user32")] public static extern bool SetForegroundWindow(System.IntPtr h);
 [DllImport("user32")] public static extern bool RegisterHotKey(System.IntPtr h,int id,uint mods,uint key);
 [DllImport("user32")] public static extern bool UnregisterHotKey(System.IntPtr h,int id);'
@@ -55,7 +62,12 @@ try {
     }
     $children += Start-Process "$bin/examples/probe.exe" -ArgumentList child,($screens[0].Bounds.X + 400),($screens[0].Bounds.Y + 40) -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 500
+    $existing = $children[0].MainWindowHandle
+    [Test.Probe]::ShowWindowAsync($existing,3) | Out-Null
+    Start-Sleep -Milliseconds 300
+    Assert-Probe ([Test.Probe]::IsZoomed($existing)) 'fixture must start maximized'
     $wm = Start-Manager
+    Assert-Probe (![Test.Probe]::IsZoomed($existing)) 'restore maximized window on launch'
     $clients = Invoke-Control clients
     Assert-Probe ($clients.Count -eq $children.Count) 'fixture discovery'
     Assert-Probe (($clients | Where-Object monitor -eq $screens[0].DeviceName).Count -eq 2) 'monitor placement'
@@ -66,6 +78,16 @@ try {
     Assert-Probe ($pair[1].bounds.x - $pair[0].bounds.x - $pair[0].bounds.w -eq 6) 'inner gap'
     Assert-Probe ([Test.Probe]::SetForegroundWindow($pair[0].id)) 'fixture activation'
     Start-Sleep -Milliseconds 100
+    $overlay = [Test.Probe]::FindWindow('vdesk-wm.border',$null)
+    $region = [Test.Probe]::CreateRectRgn(0,0,0,0)
+    try {
+        Assert-Probe ([Test.Probe]::GetWindowRgn($overlay,$region) -gt 0) 'active border'
+        Assert-Probe (![Test.Probe]::PtInRegion($region,0,0)) 'rounded corner'
+        Assert-Probe ([Test.Probe]::PtInRegion($region,100,0)) 'top edge'
+        Assert-Probe (![Test.Probe]::PtInRegion($region,100,100)) 'transparent interior'
+    } finally {
+        [Test.Probe]::DeleteObject($region) | Out-Null
+    }
     $intermediate = $false
     $timer = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Control resizewindow right 40 | Out-Null
@@ -114,6 +136,13 @@ try {
     Save-Settings
     Assert-Probe (!(Invoke-Control status).tray) 'tray disable'
     Assert-Probe ($null -eq (Get-Item $runKey).GetValue('vdesk-wm')) 'startup removal'
+    [Test.Probe]::ShowWindowAsync($existing,3) | Out-Null
+    Start-Sleep -Milliseconds 300
+    Invoke-Control reload | Out-Null
+    Assert-Probe ([Test.Probe]::IsZoomed($existing)) 'manual maximize after launch'
+    [Test.Probe]::ShowWindowAsync($existing,4) | Out-Null
+    Start-Sleep -Milliseconds 300
+    Invoke-Control reload | Out-Null
     $wm.Refresh()
     $cpu = $wm.CPU
     Start-Sleep -Seconds 3

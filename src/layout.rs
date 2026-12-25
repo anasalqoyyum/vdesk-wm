@@ -158,6 +158,18 @@ impl Tree {
     pub fn insert(&mut self, id: usize, focus: usize, area: Rect, ratio: f32, gap: i32) {
         if let Some(n) = &mut self.0 {
             if !n.has(id) {
+                // Initial discovery has no focused tile. Split the largest available one.
+                let focus = if n.has(focus) {
+                    focus
+                } else {
+                    let mut tiles = Vec::new();
+                    n.arrange(area, gap, true, &mut tiles);
+                    tiles
+                        .into_iter()
+                        .max_by_key(|(_, r)| i64::from(r.w.max(0)) * i64::from(r.h.max(0)))
+                        .unwrap()
+                        .0
+                };
                 n.insert(id, focus, area, ratio, gap)
             }
         } else {
@@ -270,4 +282,21 @@ fn resizing_a_nested_tile_can_change_an_outer_split() {
     assert_eq!(tiles[1].1.w, 600);
     assert_eq!(tiles[2].1.w, 600);
     assert_eq!(tiles[2].1.h, 400);
+}
+
+#[test]
+fn existing_windows_share_space_before_focus_is_known() {
+    let area = Rect {
+        x: 0,
+        y: 0,
+        w: 1600,
+        h: 1000,
+    };
+    let mut tree = Tree::default();
+    for id in 1..=4 {
+        tree.insert(id, 0, area, 0.5, 0)
+    }
+    let tiles = tree.arrange(area, 0, true);
+    assert_eq!(tiles.len(), 4);
+    assert!(tiles.iter().all(|(_, r)| r.w == 800 && r.h == 500));
 }

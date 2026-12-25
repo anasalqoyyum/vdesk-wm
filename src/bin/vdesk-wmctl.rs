@@ -35,7 +35,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(pipe()?)?;
+        .open(pipe()?).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(e.kind(), "Cannot connect to vdesk-wm. Start vdesk-wm.exe first. If it exited, check %USERPROFILE%\\.config\\vdesk-wm\\startup-error.log.")
+            } else { e }
+        })?;
     if matches!(
         command.split_whitespace().next(),
         Some(

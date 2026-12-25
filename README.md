@@ -2,7 +2,7 @@
 
 An experimental tiling window manager for Windows 11 x64. The Rust daemon runs in your user session. It uses Win32 events, a dwindle tree for each monitor and workspace, and a local named pipe. It runs independently of [vdesk-bar](https://github.com/anasalqoyyum/vdesk-bar).
 
-**This is an early build.** The daemon rearranges eligible windows as soon as it starts. Test it with the allowlist below first. Save your work and exit any other tiling manager. The [Windows test report](TESTING.md) covers the checks and remaining risks.
+**This is an early build.** The daemon rearranges eligible windows as soon as it starts. Save your work and exit any other tiling manager. The [Windows test report](TESTING.md) covers the checks and remaining risks.
 
 ## Build and start
 
@@ -11,28 +11,14 @@ Install stable Rust for the MSVC x64 target and the Visual Studio C++ build tool
 ```powershell
 cargo build --release --locked
 cd target\release
-.\vdesk-wmctl.exe init-config
-notepad "$env:USERPROFILE\.config\vdesk-wm\config.json"
-```
-
-The CLI creates the full default configuration and refuses to overwrite an existing file. For a first run, add these rules to restrict management to Notepad. Replace the existing `windowRules` field.
-
-```json
-{
-  "windowRules": [
-    { "exe": "notepad.exe", "action": "tile" },
-    { "action": "ignore" }
-  ]
-}
-```
-
-```powershell
 Start-Process .\vdesk-wm.exe
 .\vdesk-wmctl.exe doctor
 .\vdesk-wmctl.exe clients
 .\vdesk-wmctl.exe workspaces
 .\vdesk-wmctl.exe quit
 ```
+
+The daemon creates the default config at `%USERPROFILE%\.config\vdesk-wm\config.json` on first launch. To edit the defaults before starting, run `vdesk-wmctl.exe init-config`. The default `windowRules` list is empty. The manager tiles all eligible windows, including windows already maximized at launch. Minimized, fullscreen and floating windows keep their state. You can still maximize a window after startup.
 
 The daemon has no console, taskbar entry or tray icon by default. Check `startup-error.log` next to the config if startup fails. Quit restores windows hidden by the daemon. Ordinary tiled windows retain their last size and position.
 
@@ -96,7 +82,7 @@ Edit `%USERPROFILE%\.config\vdesk-wm\config.json`. The daemon watches the direct
 
 * `layout` uses `dwindle`. Gaps accept 0 to 256 physical pixels. The default ratio is 0.5. Set `preserveSplit` to false to recompute orientations when the available rectangle changes.
 * `animations` defaults to 120 ms with `easeOutCubic`. Set `enabled` to false to disable it. Workspace changes cancel pending animation frames.
-* `border` uses a click-through overlay. The default width is 2 DIP and the color is `#7AA2F7`.
+* `border` uses a click-through overlay with DPI-scaled Windows 11 corners. It uses the window's DWM corner preference and estimates the default radius at 8 DIP. The default width is 2 DIP and the color is `#7AA2F7`.
 * `windowRules` uses the first matching rule. All specified fields must match exactly, ignoring ASCII case. Fields are `exe`, `path`, `class` and `title`. Omitted fields match anything. Actions are `ignore`, `float` and `tile`. Unmatched eligible windows tile. Shell exclusions, elevation checks, configured games and fixed-size constraints take priority.
 * `gameMode.executables` accepts file names or full paths. Listed games always stay out of tiling. Set `autoDetect` to true to suspend management while a listed game has focus. Set `detectFullscreen` to true for a foreground fullscreen heuristic. Manual Game Mode, automatic detection and pause are independent. Resume clears pause. Game Mode off clears manual Game Mode.
 * `showTrayIcon` enables the menu. `launchAtLogin` registers the executable under the current user's Windows Run key. Both default to false.

@@ -399,6 +399,46 @@ unsafe extern "system" fn paint_border(h: HWND, msg: u32, w: usize, l: isize) ->
         DefWindowProcW(h, msg, w, l)
     }
 }
+fn corner_radius(id: usize, dpi: i32) -> i32 {
+    if zoomed(id) {
+        return 0;
+    }
+    let mut preference = DWMWCP_DEFAULT;
+    unsafe {
+        DwmGetWindowAttribute(
+            id as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as _,
+            (&raw mut preference).cast(),
+            size_of_val(&preference) as _,
+        );
+    }
+    // DWM exposes the preference, but not the rendered radius.
+    let dip = match preference {
+        DWMWCP_DONOTROUND => 0,
+        DWMWCP_ROUNDSMALL => 4,
+        _ => 8,
+    };
+    (dip * dpi + 48) / 96
+}
+
+fn frame_region(r: Rect, radius: i32) -> HRGN {
+    unsafe {
+        if radius == 0 {
+            CreateRectRgn(r.x, r.y, r.x + r.w, r.y + r.h)
+        } else {
+            // CreateRoundRectRgn excludes the bottom and right boundary pixels.
+            CreateRoundRectRgn(
+                r.x,
+                r.y,
+                r.x + r.w + 1,
+                r.y + r.h + 1,
+                radius * 2,
+                radius * 2,
+            )
+        }
+    }
+}
+
 pub struct BorderWindow(HWND);
 impl BorderWindow {
     pub fn new() -> Self {
@@ -438,12 +478,25 @@ impl BorderWindow {
                 return;
             }
             let r = bounds(id).1;
-            let g = ((c.width * GetDpiForWindow(id as _) as i32 + 48) / 96).max(1);
+            let dpi = GetDpiForWindow(id as _) as i32;
+            let g = ((c.width * dpi + 48) / 96).max(1);
+            let radius = corner_radius(id, dpi);
             let color = u32::from_str_radix(&c.active_color[1..], 16).unwrap();
             SetWindowLongPtrW(self.0, GWLP_USERDATA, (color.swap_bytes() >> 8) as isize);
-            let region = CreateRectRgn(0, 0, r.w + 2 * g, r.h + 2 * g);
-            let hole = CreateRectRgn(g, g, r.w + g, r.h + g);
-            CombineRgn(region, region, hole, RGN_DIFF);
+            let inside = Rect {
+                x: g,
+                y: g,
+                w: r.w,
+                h: r.h,
+            };
+            let region = frame_region(inside.inset(-g), if radius == 0 { 0 } else { radius + g });
+            let hole = frame_region(inside, radius);
+            if CombineRgn(region, region, hole, RGN_DIFF) == 0 {
+                DeleteObject(hole);
+                DeleteObject(region);
+                ShowWindow(self.0, SW_HIDE);
+                return;
+            }
             DeleteObject(hole);
             if SetWindowRgn(self.0, region, 0) == 0 {
                 DeleteObject(region);

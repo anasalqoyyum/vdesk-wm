@@ -206,7 +206,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         3 => {
                             let _ = manager.reload(false);
                         }
-                        4 => manager.refresh(false),
+                        4 | 5 => manager.refresh(false),
                         _ => {}
                     }
                 }

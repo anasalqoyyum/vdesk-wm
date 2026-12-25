@@ -35,6 +35,7 @@ pub struct Manager {
     pub hwnd: HWND,
     pub config: Config,
     pub pause: Pause,
+    startup: bool,
     displays: Vec<Monitor>,
     spaces: HashMap<Key, Space>,
     active: HashMap<String, u128>,
@@ -67,6 +68,7 @@ impl Manager {
             hwnd,
             config: c.clone(),
             pause: Pause::default(),
+            startup: true,
             displays: vec![],
             spaces: HashMap::new(),
             active: HashMap::new(),
@@ -322,7 +324,24 @@ impl Manager {
             self.border.draw(0, &self.config.border);
             return;
         }
-        let instant = !animate || old || active != self.active;
+        let startup = std::mem::take(&mut self.startup);
+        if startup {
+            let mut restoring = false;
+            for (&id, w) in &self.clients {
+                if !w.float && !minimized(id) && zoomed(id) && visible(id) && cloaked(id) == Some(0)
+                {
+                    restoring |= unsafe { ShowWindowAsync(id as _, SW_SHOWNOACTIVATE) != 0 };
+                }
+            }
+            if restoring {
+                // A restore can emit only location events. Recheck once after the window processes it.
+                unsafe {
+                    SetTimer(self.hwnd, 5, 150, None);
+                }
+                return;
+            }
+        }
+        let instant = startup || !animate || old || active != self.active;
         let mut targets = vec![];
         let mut focus_targets = vec![];
         for m in &self.displays {
