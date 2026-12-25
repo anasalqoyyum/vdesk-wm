@@ -1,3 +1,4 @@
+pub mod border;
 pub mod config;
 pub mod ipc;
 pub mod layout;
