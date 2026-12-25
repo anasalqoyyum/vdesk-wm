@@ -14,10 +14,10 @@ use windows_sys::{
     core::w,
 };
 use winvd::*;
+
 fn restore(id: usize) -> bool {
     request_show(id) && reveal(vec![id], Duration::from_millis(60)).is_empty()
 }
-
 struct Fixture(Child, usize);
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -117,6 +117,15 @@ fn main() {
                     null_mut(),
                 );
                 assert!(!h.is_null());
+                if let Some(corner) = args.get(4) {
+                    let corner: i32 = corner.parse().unwrap();
+                    DwmSetWindowAttribute(
+                        h,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as _,
+                        (&raw const corner).cast(),
+                        4,
+                    );
+                }
                 ShowWindow(h, SW_SHOWNA);
                 println!("{}", h as usize);
                 std::io::stdout().flush().unwrap();

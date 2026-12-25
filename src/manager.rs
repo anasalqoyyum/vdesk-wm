@@ -749,7 +749,7 @@ impl Manager {
         }
         self.draw()
     }
-    pub fn draw(&self) {
+    pub fn draw(&mut self) {
         let id = foreground();
         let show = !self.stopped()
             && self.state.clients.get(&id).is_some_and(|w| {

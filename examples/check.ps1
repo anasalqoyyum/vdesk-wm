@@ -1,23 +1,29 @@
 # Run with pwsh after cargo build --release --bins --examples.
-param([switch]$Native)
+# -Border stops after the overlay checks. It hides no window and leaves the Run key alone.
+param([switch]$Native, [switch]$Border)
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $PSScriptRoot '../target/release'
 $runKey = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Run'
 if ((Get-Item $runKey).GetValue('vdesk-wm') -or (Get-Process vdesk-wm -ErrorAction SilentlyContinue)) {
     throw 'Stop vdesk-wm and disable launch at login before testing'
 }
-Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Name Probe -Namespace Test -MemberDefinition '[DllImport("user32")] public static extern bool IsWindowVisible(System.IntPtr h);
 [DllImport("user32")] public static extern bool ShowWindowAsync(System.IntPtr h,int cmd);
 [DllImport("user32")] public static extern bool IsZoomed(System.IntPtr h);
-[DllImport("user32")] public static extern System.IntPtr FindWindow(string cls,string title);
-[DllImport("user32")] public static extern int GetWindowRgn(System.IntPtr h,System.IntPtr region);
-[DllImport("gdi32")] public static extern System.IntPtr CreateRectRgn(int x,int y,int right,int bottom);
-[DllImport("gdi32")] public static extern bool PtInRegion(System.IntPtr region,int x,int y);
-[DllImport("gdi32")] public static extern bool DeleteObject(System.IntPtr region);
+[DllImport("user32",CharSet=CharSet.Unicode)] public static extern System.IntPtr FindWindowEx(System.IntPtr parent,System.IntPtr after,string cls,string title);
+[DllImport("user32")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);
+[DllImport("user32")] public static extern int GetDpiForWindow(System.IntPtr h);
+[DllImport("user32")] public static extern bool GetWindowRect(System.IntPtr h,int[] r);
+[DllImport("user32")] public static extern int GetWindowLongW(System.IntPtr h,int index);
+[DllImport("user32")] public static extern bool GetLayeredWindowAttributes(System.IntPtr h,out uint key,out byte alpha,out uint flags);
+[DllImport("user32")] public static extern System.IntPtr WindowFromPoint(long point);
+[DllImport("user32")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32")] public static extern bool PrintWindow(System.IntPtr h,System.IntPtr dc,uint flags);
 [DllImport("user32")] public static extern bool SetForegroundWindow(System.IntPtr h);
 [DllImport("user32")] public static extern bool RegisterHotKey(System.IntPtr h,int id,uint mods,uint key);
 [DllImport("user32")] public static extern bool UnregisterHotKey(System.IntPtr h,int id);'
+[Test.Probe]::SetThreadDpiAwarenessContext(-4) | Out-Null
 $prior = $env:USERPROFILE
 $folder = Join-Path $bin ('fixture-' + [guid]::NewGuid())
 $config = Join-Path $folder '.config/vdesk-wm/config.json'
@@ -48,6 +54,77 @@ function Start-Manager {
 function Assert-Probe($ok, $reason) {
     if (!$ok) { throw $reason }
 }
+function Get-Overlays {
+    $h = [IntPtr]::Zero
+    while (($h = [Test.Probe]::FindWindowEx(0,$h,'vdesk-wm.border',[NullString]::Value)) -ne 0) {
+        $r = [int[]]::new(4)
+        [Test.Probe]::GetWindowRect($h,$r) | Out-Null
+        [pscustomobject]@{id=$h; x=$r[0]; y=$r[1]; right=$r[2]; bottom=$r[3]; w=$r[2]-$r[0]; h=$r[3]-$r[1]; visible=[Test.Probe]::IsWindowVisible($h)}
+    }
+}
+# Reads the overlay itself. PrintWindow leaves the premultiplied color over black.
+function Get-Pixels($overlay) {
+    $image = [Drawing.Bitmap]::new($overlay.w,$overlay.h)
+    $graphics = [Drawing.Graphics]::FromImage($image)
+    $dc = $graphics.GetHdc()
+    $ok = [Test.Probe]::PrintWindow($overlay.id,$dc,2)
+    $graphics.ReleaseHdc($dc)
+    $graphics.Dispose()
+    if (!$ok) { throw 'overlay capture' }
+    $image
+}
+function Assert-Border($id, $corner) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    Assert-Probe ([Test.Probe]::SetForegroundWindow($id)) 'fixture activation'
+    $dpi = [Test.Probe]::GetDpiForWindow($id)
+    $width = [Math]::Max(1,[Math]::Floor((2 * $dpi + 48) / 96))
+    $radius = [Math]::Floor(($corner * $dpi + 48) / 96)
+    $frame = (Invoke-Control clients | Where-Object id -eq $id).bounds
+    $left = $frame.x - $width
+    $top = $frame.y - $width
+    # The parts move one after another, so a single read can see a partly moved border.
+    do {
+        $parts = @(Get-Overlays | Where-Object visible)
+        $cap = $parts | Where-Object { $_.x -eq $left -and $_.y -eq $top } | Select-Object -First 1
+        $right = ($parts.right | Measure-Object -Maximum).Maximum
+        $bottom = ($parts.bottom | Measure-Object -Maximum).Maximum
+        $matched = $cap -and $right -eq $frame.x + $frame.w + $width -and $bottom -eq $frame.y + $frame.h + $width
+    } until ($matched -or $timer.Elapsed.TotalSeconds -gt 1)
+    Assert-Probe ($parts.Count -eq 4 -and $matched) 'border surrounds the focused frame'
+    Assert-Probe ($cap.w -eq $frame.w + 2 * $width -and $cap.h -eq $width + $radius) 'border width and corner preference'
+    Assert-Probe ((($parts | ForEach-Object { $_.w * $_.h }) | Measure-Object -Sum).Sum -lt $frame.w * $frame.h / 4) 'overlay leaves the interior free'
+    foreach ($part in $parts) {
+        # Layered, no activation, tool window, transparent to input and topmost.
+        Assert-Probe (([Test.Probe]::GetWindowLongW($part.id,-20) -band 0x080800A8) -eq 0x080800A8) 'overlay style'
+        $key = [uint32]0; $alpha = [byte]0; $flags = [uint32]0
+        Assert-Probe (![Test.Probe]::GetLayeredWindowAttributes($part.id,[ref]$key,[ref]$alpha,[ref]$flags)) 'per-pixel alpha'
+        $x = $part.x + [Math]::Floor($part.w / 2)
+        $y = $part.y + [Math]::Floor($part.h / 2)
+        $hit = [Test.Probe]::WindowFromPoint(([long]$y -shl 32) -bor ([long]$x -band 0xFFFFFFFFL))
+        Assert-Probe ($hit -notin $parts.id) 'click-through'
+    }
+    $image = Get-Pixels $cap
+    try {
+        $accent = [Drawing.Color]::FromArgb(0x7A,0xA2,0xF7)
+        $solid = { param($x,$y) $c = $image.GetPixel($x,$y); $c.R -eq $accent.R -and $c.G -eq $accent.G -and $c.B -eq $accent.B }
+        foreach ($y in 0..($width - 1)) { Assert-Probe (& $solid 100 $y) 'solid top edge' }
+        $ramp = foreach ($x in 0..($width + $radius)) { [int]$image.GetPixel($x,0).B }
+        $inner = foreach ($x in $width..($width + $radius)) { [int]$image.GetPixel($x,($cap.h - 1)).B }
+        if ($radius) {
+            Assert-Probe ($image.GetPixel(100,$width).B -eq 0) 'transparent interior'
+            Assert-Probe ($ramp[0] -eq 0) 'rounded corner'
+            Assert-Probe (@($ramp | Where-Object { $_ -gt 0 -and $_ -lt $accent.B }).Count -gt 0) 'smooth outer contour'
+            $partial = foreach ($y in $width..($cap.h - 1)) { $b = $image.GetPixel($y,$y).B; if ($b -gt 0 -and $b -lt $accent.B) { $b } }
+            Assert-Probe ($inner[-1] -eq 0 -and $partial) 'smooth inner contour'
+        } else {
+            Assert-Probe (@($ramp | Where-Object { $_ -ne $accent.B }).Count -eq 0) 'square corner'
+        }
+    } finally {
+        $image.Dispose()
+    }
+    Assert-Probe ([Test.Probe]::GetForegroundWindow() -eq $id) 'overlay keeps the focus'
+    "Border matched after $([Math]::Round($timer.Elapsed.TotalMilliseconds)) ms, $dpi DPI, radius $radius, first row $ramp"
+}
 $children = @()
 $wm = $null
 try {
@@ -58,9 +135,9 @@ try {
     foreach ($screen in $screens) {
         $x = $screen.Bounds.X + 20
         $y = $screen.Bounds.Y + 40
-        $children += Start-Process "$bin/examples/probe.exe" -ArgumentList child,$x,$y -PassThru -WindowStyle Hidden
+        $children += Start-Process "$bin/examples/probe.exe" -ArgumentList child,$x,$y,$(if ($children) {3} else {0}) -PassThru -WindowStyle Hidden
     }
-    $children += Start-Process "$bin/examples/probe.exe" -ArgumentList child,($screens[0].Bounds.X + 400),($screens[0].Bounds.Y + 40) -PassThru -WindowStyle Hidden
+    $children += Start-Process "$bin/examples/probe.exe" -ArgumentList child,($screens[0].Bounds.X + 400),($screens[0].Bounds.Y + 40),1 -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 500
     $existing = $children[0].MainWindowHandle
     [Test.Probe]::ShowWindowAsync($existing,3) | Out-Null
@@ -68,6 +145,9 @@ try {
     Assert-Probe ([Test.Probe]::IsZoomed($existing)) 'fixture must start maximized'
     $wm = Start-Manager
     Assert-Probe (![Test.Probe]::IsZoomed($existing)) 'restore maximized window on launch'
+    # Later draws can hide a wrong stacking order, so check it before the first focus change.
+    $lower = Get-Overlays | Where-Object { !([Test.Probe]::GetWindowLongW($_.id,-20) -band 8) }
+    Assert-Probe (!$lower) 'overlay stays above the window shadow'
     $clients = Invoke-Control clients
     Assert-Probe ($clients.Count -eq $children.Count) 'fixture discovery'
     Assert-Probe (($clients | Where-Object monitor -eq $screens[0].DeviceName).Count -eq 2) 'monitor placement'
@@ -76,18 +156,13 @@ try {
     Assert-Probe ($second.ExitCode -ne 0) 'second instance reported success'
     $pair = $clients | Where-Object monitor -eq $screens[0].DeviceName | Sort-Object {$_.bounds.x}
     Assert-Probe ($pair[1].bounds.x - $pair[0].bounds.x - $pair[0].bounds.w -eq 6) 'inner gap'
-    Assert-Probe ([Test.Probe]::SetForegroundWindow($pair[0].id)) 'fixture activation'
-    Start-Sleep -Milliseconds 100
-    $overlay = [Test.Probe]::FindWindow('vdesk-wm.border',$null)
-    $region = [Test.Probe]::CreateRectRgn(0,0,0,0)
-    try {
-        Assert-Probe ([Test.Probe]::GetWindowRgn($overlay,$region) -gt 0) 'active border'
-        Assert-Probe (![Test.Probe]::PtInRegion($region,0,0)) 'rounded corner'
-        Assert-Probe ([Test.Probe]::PtInRegion($region,100,0)) 'top edge'
-        Assert-Probe (![Test.Probe]::PtInRegion($region,100,100)) 'transparent interior'
-    } finally {
-        [Test.Probe]::DeleteObject($region) | Out-Null
-    }
+    # Corner preferences are default for the first window, square for the last and small for others.
+    $corners = @{}
+    foreach ($child in $children) { $corners[[long]$child.MainWindowHandle] = 4 }
+    $corners[[long]$children[-1].MainWindowHandle] = 0
+    $corners[[long]$existing] = 8
+    foreach ($client in $clients) { Assert-Border $client.id $corners[[long]$client.id] }
+    Assert-Border $pair[0].id $corners[[long]$pair[0].id]
     $intermediate = $false
     $timer = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Control resizewindow right 40 | Out-Null
@@ -98,6 +173,7 @@ try {
     Assert-Probe $intermediate 'animation frame'
     "Resize observed after $($timer.Elapsed.TotalMilliseconds) ms"
     Assert-Probe ($left.bounds.w -eq ($pair[0].bounds.w + 40)) 'resize split'
+    Assert-Border $pair[0].id $corners[[long]$pair[0].id]
     Invoke-Control swapwindow right | Out-Null
     Start-Sleep -Milliseconds 250
     $right = Invoke-Control clients | Where-Object id -eq $pair[0].id
@@ -105,13 +181,32 @@ try {
     Invoke-Control focusnext | Out-Null
     Start-Sleep -Milliseconds 100
     Assert-Probe ((Invoke-Control clients | Where-Object focused).id -eq $pair[1].id) 'focus cycle'
+    Assert-Border $pair[1].id $corners[[long]$pair[1].id]
+    Invoke-Control fullscreen | Out-Null
+    Start-Sleep -Milliseconds 250
+    Assert-Probe (!(Get-Overlays | Where-Object visible)) 'no border in fullscreen'
+    Invoke-Control fullscreen | Out-Null
+    Start-Sleep -Milliseconds 250
+    Assert-Border $pair[1].id $corners[[long]$pair[1].id]
     Assert-Probe (![Test.Probe]::RegisterHotKey(0,79,5,0x84)) 'normal hotkey registered'
     Assert-Probe (Invoke-Control game-mode on).manual 'game mode'
+    Assert-Probe (!(Get-Overlays | Where-Object visible)) 'no border in game mode'
     Assert-Probe ([Test.Probe]::RegisterHotKey(0,79,5,0x84)) 'normal hotkey released'
     [Test.Probe]::UnregisterHotKey(0,79) | Out-Null
     Assert-Probe (![Test.Probe]::RegisterHotKey(0,79,5,0x85)) 'resume shortcut retained'
     Assert-Probe (!(Invoke-Control game-mode off).manual) 'game mode resume'
     Assert-Probe (![Test.Probe]::RegisterHotKey(0,79,5,0x84)) 'normal hotkey restored'
+    if ($Border) {
+        $wm.Refresh()
+        $cpu = $wm.CPU
+        Start-Sleep -Seconds 3
+        $wm.Refresh()
+        "CPU seconds over 3 s $($wm.CPU-$cpu), working set $($wm.WorkingSet64) bytes"
+        Invoke-Control quit | Out-Null
+        Assert-Probe ($wm.WaitForExit(3000)) 'shutdown timeout'
+        'Border passed'
+        return
+    }
     $settings.gameMode = @{autoDetect=$true; executables=@('probe.exe')}
     Save-Settings
     Assert-Probe (Invoke-Control game-mode status).automatic 'automatic game detection'

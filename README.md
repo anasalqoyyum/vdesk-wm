@@ -90,7 +90,7 @@ Edit `%USERPROFILE%\.config\vdesk-wm\config.json`. The daemon watches the direct
 
 * `layout` uses `dwindle`. Gaps accept 0 to 256 physical pixels. The default ratio is 0.5. Set `preserveSplit` to false to recompute orientations when the available rectangle changes.
 * `animations` defaults to 120 ms with `easeOutCubic`. Set `enabled` to false to disable it. Workspace changes cancel pending animation frames.
-* `border` uses a click-through overlay with DPI-scaled Windows 11 corners. It uses the window's DWM corner preference and estimates the default radius at 8 DIP. The default width is 2 DIP and the color is `#7AA2F7`.
+* `border` uses a click-through overlay with antialiased, DPI-scaled Windows 11 corners. It uses the window's DWM corner preference and estimates the default radius at 8 DIP. The default width is 2 DIP and the color is `#7AA2F7`.
 * `windowRules` uses the first matching rule. All specified fields must match exactly, ignoring ASCII case. Fields are `exe`, `path`, `class` and `title`. Omitted fields match anything. Actions are `ignore`, `float` and `tile`. Unmatched eligible windows tile. Shell exclusions, elevation checks, configured games and fixed-size constraints take priority.
 * `gameMode.executables` accepts file names or full paths. Listed games always stay out of tiling. Set `autoDetect` to true to suspend management while a listed game has focus. Set `detectFullscreen` to true for a foreground fullscreen heuristic. Manual Game Mode, automatic detection and pause are independent. Resume clears pause. Game Mode off clears manual Game Mode.
 * `showTrayIcon` enables the menu. `launchAtLogin` registers the executable under the current user's Windows Run key. Both default to false.

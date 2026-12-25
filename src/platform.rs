@@ -2,7 +2,7 @@ use std::{
     mem::zeroed,
     ptr::{null, null_mut},
 };
-use vdesk_wm::{config::*, ipc::wide, layout::Rect, screen::*, visibility::*};
+use vdesk_wm::{border::Ring, config::*, ipc::wide, layout::Rect, screen::*, visibility::*};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -270,21 +270,8 @@ pub fn menu(h: HWND, p: &Pause) -> usize {
         id as _
     }
 }
-unsafe extern "system" fn paint_border(h: HWND, msg: u32, w: usize, l: isize) -> isize {
-    unsafe {
-        if msg == WM_PAINT {
-            let mut ps = zeroed();
-            let dc = BeginPaint(h, &mut ps);
-            let brush = CreateSolidBrush(GetWindowLongPtrW(h, GWLP_USERDATA) as u32);
-            FillRect(dc, &ps.rcPaint, brush);
-            DeleteObject(brush);
-            EndPaint(h, &ps);
-            return 0;
-        }
-        DefWindowProcW(h, msg, w, l)
-    }
-}
-fn corner_radius(id: usize, dpi: i32) -> i32 {
+/// Corner radius in DIP.
+fn corner(id: usize) -> i32 {
     if zoomed(id) {
         return 0;
     }
@@ -298,33 +285,144 @@ fn corner_radius(id: usize, dpi: i32) -> i32 {
         );
     }
     // DWM exposes the preference, but not the rendered radius.
-    let dip = match preference {
+    match preference {
         DWMWCP_DONOTROUND => 0,
         DWMWCP_ROUNDSMALL => 4,
         _ => 8,
-    };
-    (dip * dpi + 48) / 96
+    }
 }
 
-fn frame_region(r: Rect, radius: i32) -> HRGN {
-    unsafe {
-        if radius == 0 {
-            CreateRectRgn(r.x, r.y, r.x + r.w, r.y + r.h)
-        } else {
-            // CreateRoundRectRgn excludes the bottom and right boundary pixels.
-            CreateRoundRectRgn(
-                r.x,
-                r.y,
-                r.x + r.w + 1,
-                r.y + r.h + 1,
-                radius * 2,
-                radius * 2,
-            )
+/// Size, corner radius and color, which decide every pixel of a strip.
+type Contents = (i32, i32, i32, u32);
+/// Layered window for one part of the border, with a bitmap that is reused between frames.
+struct Strip {
+    hwnd: HWND,
+    dc: HDC,
+    bitmap: HBITMAP,
+    pixels: *mut u32,
+    capacity: (usize, usize),
+    drawn: Option<Contents>,
+}
+impl Strip {
+    fn new(class: *const u16, instance: HINSTANCE) -> Self {
+        unsafe {
+            Self {
+                hwnd: CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_TOPMOST,
+                    class,
+                    null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                ),
+                dc: CreateCompatibleDC(null_mut()),
+                bitmap: null_mut(),
+                pixels: null_mut(),
+                capacity: (0, 0),
+                drawn: None,
+            }
+        }
+    }
+    fn reserve(&mut self, w: usize, h: usize) -> bool {
+        if w <= self.capacity.0 && h <= self.capacity.1 {
+            return true;
+        }
+        // Spare room avoids a new bitmap on each frame of a growing window.
+        let w = w.max(self.capacity.0).next_multiple_of(64);
+        let h = h.max(self.capacity.1).next_multiple_of(64);
+        unsafe {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: w as _,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..zeroed()
+            };
+            let mut pixels = null_mut();
+            let bitmap =
+                CreateDIBSection(self.dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+            if bitmap.is_null() {
+                return false;
+            }
+            SelectObject(self.dc, bitmap);
+            DeleteObject(self.bitmap);
+            self.bitmap = bitmap;
+            self.pixels = pixels.cast();
+            self.capacity = (w, h);
+        }
+        true
+    }
+    /// Draws into the bitmap. The screen stays the same until `upload`.
+    fn paint(&mut self, ring: &Ring, r: Rect, color: u32) -> bool {
+        if self.drawn == Some((r.w, r.h, ring.radius(), color)) {
+            return true;
+        }
+        self.drawn = None;
+        if !self.reserve(r.w as _, r.h as _) {
+            return false;
+        }
+        let (stride, rows) = self.capacity;
+        unsafe {
+            GdiFlush();
+            let pixels = std::slice::from_raw_parts_mut(self.pixels, stride * rows);
+            ring.paint(r, color, stride, pixels);
+        }
+        true
+    }
+    fn upload(&mut self, ring: &Ring, r: Rect, color: u32) -> bool {
+        let contents = Some((r.w, r.h, ring.radius(), color));
+        if self.drawn == contents {
+            return true;
+        }
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as _,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as _,
+        };
+        let done = unsafe {
+            UpdateLayeredWindow(
+                self.hwnd,
+                null_mut(),
+                &POINT { x: r.x, y: r.y },
+                &SIZE { cx: r.w, cy: r.h },
+                self.dc,
+                &POINT { x: 0, y: 0 },
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0
+        };
+        if done {
+            self.drawn = contents;
+        }
+        done
+    }
+}
+impl Drop for Strip {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.hwnd);
+            DeleteDC(self.dc);
+            DeleteObject(self.bitmap);
         }
     }
 }
 
-pub struct BorderWindow(HWND);
+pub struct BorderWindow([Strip; 4]);
 impl BorderWindow {
     pub fn new() -> Self {
         unsafe {
@@ -333,80 +431,63 @@ impl BorderWindow {
             let wc = WNDCLASSW {
                 hInstance: instance,
                 lpszClassName: class,
-                lpfnWndProc: Some(paint_border),
+                lpfnWndProc: Some(DefWindowProcW),
                 ..zeroed()
             };
             RegisterClassW(&wc);
-            Self(CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                class,
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                null_mut(),
-                null_mut(),
-                instance,
-                null_mut(),
-            ))
+            Self(std::array::from_fn(|_| Strip::new(class, instance)))
         }
     }
-    pub fn draw(&self, id: usize, c: &Border) {
-        unsafe {
-            if self.0.is_null() {
-                return;
+    pub fn draw(&mut self, id: usize, c: &Border) {
+        if id == 0 || !c.enabled || !self.show(id, c) {
+            for strip in &self.0 {
+                unsafe { ShowWindow(strip.hwnd, SW_HIDE) };
             }
-            if id == 0 || !c.enabled {
-                ShowWindow(self.0, SW_HIDE);
-                return;
-            }
-            let r = bounds(id).1;
-            let dpi = GetDpiForWindow(id as _) as i32;
-            let g = ((c.width * dpi + 48) / 96).max(1);
-            let radius = corner_radius(id, dpi);
-            let color = u32::from_str_radix(&c.active_color[1..], 16).unwrap();
-            SetWindowLongPtrW(self.0, GWLP_USERDATA, (color.swap_bytes() >> 8) as isize);
-            let inside = Rect {
-                x: g,
-                y: g,
-                w: r.w,
-                h: r.h,
-            };
-            let region = frame_region(inside.inset(-g), if radius == 0 { 0 } else { radius + g });
-            let hole = frame_region(inside, radius);
-            if CombineRgn(region, region, hole, RGN_DIFF) == 0 {
-                DeleteObject(hole);
-                DeleteObject(region);
-                ShowWindow(self.0, SW_HIDE);
-                return;
-            }
-            DeleteObject(hole);
-            if SetWindowRgn(self.0, region, 0) == 0 {
-                DeleteObject(region);
-                ShowWindow(self.0, SW_HIDE);
-                return;
-            }
-            SetLayeredWindowAttributes(self.0, 0, 255, LWA_ALPHA);
-            SetWindowPos(
-                self.0,
-                HWND_TOPMOST,
-                r.x - g,
-                r.y - g,
-                r.w + g * 2,
-                r.h + g * 2,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            InvalidateRect(self.0, null(), 0);
-            UpdateWindow(self.0);
         }
     }
-}
-impl Drop for BorderWindow {
-    fn drop(&mut self) {
+    fn show(&mut self, id: usize, c: &Border) -> bool {
+        let frame = bounds(id).1;
+        if frame.w <= 0 || frame.h <= 0 {
+            return false;
+        }
+        let dpi = unsafe { GetDpiForWindow(id as _) } as i32;
+        let ring = Ring::new(frame, c.width, corner(id), dpi);
+        let color = u32::from_str_radix(&c.active_color[1..], 16).unwrap();
+        let parts = ring.strips();
+        // Painting first keeps the time between the four window updates short.
+        for step in [Strip::paint, Strip::upload] {
+            for (strip, r) in self.0.iter_mut().zip(parts) {
+                if r.h > 0 && !step(strip, &ring, r, color) {
+                    return false;
+                }
+            }
+        }
         unsafe {
-            DestroyWindow(self.0);
+            let mut batch = BeginDeferWindowPos(4);
+            // A fixed order among the strips lets Windows skip a border that did not change.
+            let mut above = HWND_TOPMOST;
+            for (strip, r) in self.0.iter().zip(parts) {
+                if batch.is_null() {
+                    return false;
+                }
+                let show = if r.h > 0 {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_HIDEWINDOW
+                };
+                batch = DeferWindowPos(
+                    batch,
+                    strip.hwnd,
+                    above,
+                    r.x,
+                    r.y,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | show,
+                );
+                above = strip.hwnd;
+            }
+            !batch.is_null() && EndDeferWindowPos(batch) != 0
         }
     }
 }
