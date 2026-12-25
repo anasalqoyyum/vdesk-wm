@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 mod manager;
 mod platform;
-use manager::Manager;
+use manager::{Manager, RESPONDED, RESTORE, SETTLE};
 use platform::*;
 use std::{
     mem::zeroed,
@@ -89,9 +89,8 @@ fn watch_config() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     unsafe {
         let _lock = lock()?;
-        if visibility::recover() > 0 {
-            return Err("orphaned windows could not be restored".into());
-        }
+        // Windows that do not respond keep their marker. The manager retries and lists them in status.
+        visibility::recover(std::time::Duration::from_millis(500));
         if !path().exists() {
             init()?
         }
@@ -192,7 +191,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     manager.refresh(false);
                     SetTimer(h, 4, 350, None);
                 }
-                GEOMETRY => manager.draw(),
+                GEOMETRY => {
+                    if manager.geometry() {
+                        post(UPDATE)
+                    }
+                }
+                RESPONDED => manager.responded(msg.wParam),
                 WM_TIMER => {
                     if msg.wParam != 1 {
                         KillTimer(h, msg.wParam);
@@ -206,7 +210,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         3 => {
                             let _ = manager.reload(false);
                         }
-                        4 | 5 => manager.refresh(false),
+                        4 | RESTORE => manager.refresh(false),
+                        SETTLE => manager.settle(),
                         _ => {}
                     }
                 }
@@ -248,6 +253,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             UnhookWinEvent(hook);
         }
         drop(manager);
+        // The pipe thread still has to deliver the reply to a quit command.
+        std::thread::sleep(std::time::Duration::from_millis(30));
         DestroyWindow(h);
         Ok(())
     }

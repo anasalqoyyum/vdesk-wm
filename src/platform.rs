@@ -1,9 +1,8 @@
-use serde::Serialize;
 use std::{
     mem::zeroed,
     ptr::{null, null_mut},
 };
-use vdesk_wm::{config::*, ipc::wide, layout::Rect, visibility::*};
+use vdesk_wm::{config::*, ipc::wide, layout::Rect, screen::*, visibility::*};
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -14,57 +13,16 @@ use windows_sys::{
     core::w,
 };
 
-pub fn rect(r: RECT) -> Rect {
-    Rect {
-        x: r.left,
-        y: r.top,
-        w: r.right - r.left,
-        h: r.bottom - r.top,
-    }
-}
-#[derive(Clone, Serialize)]
-pub struct Monitor {
-    pub name: String,
-    pub work: Rect,
-    pub full: Rect,
-    #[serde(skip)]
-    pub handle: usize,
-}
-fn string(s: &[u16]) -> String {
-    String::from_utf16_lossy(s.split(|c| *c == 0).next().unwrap())
-}
-pub fn monitors() -> Vec<Monitor> {
-    unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, p: isize) -> i32 {
-        unsafe {
-            let mut info: MONITORINFOEXW = zeroed();
-            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as _;
-            if GetMonitorInfoW(h, &mut info.monitorInfo) != 0 {
-                (*(p as *mut Vec<Monitor>)).push(Monitor {
-                    name: string(&info.szDevice),
-                    work: rect(info.monitorInfo.rcWork),
-                    full: rect(info.monitorInfo.rcMonitor),
-                    handle: h as _,
-                })
-            }
-            1
-        }
-    }
-    let mut v: Vec<Monitor> = vec![];
-    unsafe { EnumDisplayMonitors(null_mut(), null(), Some(collect), (&raw mut v) as _) };
-    v.sort_by_key(|m| m.name.clone());
-    v
-}
-pub fn monitor(id: usize) -> usize {
-    unsafe {
-        let mut pt = zeroed();
-        GetCursorPos(&mut pt);
-        let h = MonitorFromWindow(id as _, MONITOR_DEFAULTTONULL);
-        if h.is_null() {
-            MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) as _
-        } else {
-            h as _
-        }
-    }
+pub fn cursor(displays: &[Monitor]) -> Option<&Monitor> {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut pt) };
+    let r = Rect {
+        x: pt.x,
+        y: pt.y,
+        w: 1,
+        h: 1,
+    };
+    locate(r, displays).or(primary(displays))
 }
 pub fn foreground() -> usize {
     unsafe { GetForegroundWindow() as _ }
@@ -73,26 +31,6 @@ pub fn focus(id: usize) {
     unsafe {
         SetForegroundWindow(id as _);
     }
-}
-pub fn bounds(id: usize) -> (Rect, Rect) {
-    unsafe {
-        let mut r = zeroed();
-        GetWindowRect(id as _, &mut r);
-        let mut frame = r;
-        DwmGetWindowAttribute(
-            id as _,
-            DWMWA_EXTENDED_FRAME_BOUNDS as _,
-            (&raw mut frame).cast(),
-            size_of::<RECT>() as _,
-        );
-        (rect(r), rect(frame))
-    }
-}
-pub fn zoomed(id: usize) -> bool {
-    unsafe { IsZoomed(id as _) != 0 }
-}
-pub fn minimized(id: usize) -> bool {
-    unsafe { IsIconic(id as _) != 0 }
 }
 pub fn fullscreen(id: usize, m: &Monitor) -> bool {
     !zoomed(id) && bounds(id).1 == m.full
@@ -133,12 +71,13 @@ pub fn game(c: &Config, path: &str) -> bool {
         s.eq_ignore_ascii_case(path) || s.eq_ignore_ascii_case(path.rsplit('\\').next().unwrap())
     })
 }
-pub fn inspect(id: usize, c: &Config) -> Option<(u32, Action)> {
+/// Returns how to manage a window. A `known` client keeps its place while it hangs or has no title.
+pub fn inspect(id: usize, c: &Config, known: bool) -> Option<(u32, Action)> {
     unsafe {
         let h = id as HWND;
         if !visible(id)
             || cloaked(id) != Some(0)
-            || IsHungAppWindow(h) != 0
+            || !known && IsHungAppWindow(h) != 0
             || h == GetShellWindow()
             || !GetWindow(h, GW_OWNER).is_null()
         {
@@ -165,11 +104,12 @@ pub fn inspect(id: usize, c: &Config) -> Option<(u32, Action)> {
                 | "XamlExplorerHostIslandWindow"
                 | "tooltips_class32"
                 | "MultitaskingViewFrame"
+                | "Ghost"
         ) {
             return None;
         }
         buf.fill(0);
-        if GetWindowTextW(h, buf.as_mut_ptr(), 512) == 0 {
+        if GetWindowTextW(h, buf.as_mut_ptr(), 512) == 0 && !known {
             return None;
         }
         let (pid, path) = process(id)?;
@@ -202,61 +142,6 @@ pub fn inspect(id: usize, c: &Config) -> Option<(u32, Action)> {
                 action
             },
         ))
-    }
-}
-pub fn fits(id: usize, r: Rect) -> bool {
-    unsafe {
-        if r.w <= 0 || r.h <= 0 {
-            return false;
-        }
-        let mut info: MINMAXINFO = zeroed();
-        let mut result = 0;
-        SendMessageTimeoutW(
-            id as _,
-            WM_GETMINMAXINFO,
-            0,
-            (&raw mut info) as _,
-            SMTO_ABORTIFHUNG | SMTO_BLOCK,
-            20,
-            &mut result,
-        ) != 0
-            && info.ptMinTrackSize.x <= r.w
-            && info.ptMinTrackSize.y <= r.h
-    }
-}
-pub fn place(moves: &[(usize, Rect)]) {
-    unsafe {
-        if moves.is_empty() {
-            return;
-        }
-        let mut batch = BeginDeferWindowPos(moves.len() as _);
-        for &(id, target) in moves {
-            if batch.is_null() {
-                return;
-            }
-            let (r, b) = bounds(id);
-            if b == target
-                || !visible(id)
-                || minimized(id)
-                || zoomed(id)
-                || IsHungAppWindow(id as _) != 0
-            {
-                continue;
-            }
-            batch = DeferWindowPos(
-                batch,
-                id as _,
-                null_mut(),
-                target.x + r.x - b.x,
-                target.y + r.y - b.y,
-                target.w + r.w - b.w,
-                target.h + r.h - b.h,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-            );
-        }
-        if !batch.is_null() {
-            EndDeferWindowPos(batch);
-        }
     }
 }
 pub fn hotkey(s: &str) -> Result<(u32, u32), String> {

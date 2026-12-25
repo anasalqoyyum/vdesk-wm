@@ -1,6 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: i32,
     pub y: i32,
@@ -40,6 +40,26 @@ impl Rect {
             _ => (y, x),
         };
         (along > 0).then_some(along + across.abs() * 2)
+    }
+    /// Width and height of the shared area, or zero.
+    pub fn shared(self, b: Self) -> (i32, i32) {
+        let w = (self.x + self.w).min(b.x + b.w) - self.x.max(b.x);
+        let h = (self.y + self.h).min(b.y + b.h) - self.y.max(b.y);
+        if w > 0 && h > 0 { (w, h) } else { (0, 0) }
+    }
+    pub fn overlap(self, b: Self) -> i64 {
+        let (w, h) = self.shared(b);
+        i64::from(w) * i64::from(h)
+    }
+    pub fn clamp(self, area: Self) -> Self {
+        let w = self.w.min(area.w);
+        let h = self.h.min(area.h);
+        Self {
+            x: self.x.clamp(area.x, area.x + area.w - w),
+            y: self.y.clamp(area.y, area.y + area.h - h),
+            w,
+            h,
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -155,6 +175,9 @@ impl Node {
 #[derive(Default, Clone, Debug)]
 pub struct Tree(Option<Node>);
 impl Tree {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
     pub fn insert(&mut self, id: usize, focus: usize, area: Rect, ratio: f32, gap: i32) {
         if let Some(n) = &mut self.0 {
             if !n.has(id) {
